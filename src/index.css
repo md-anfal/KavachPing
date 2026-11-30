@@ -1,0 +1,270 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-canvas text-ink-900 antialiased;
+    background-image:
+      radial-gradient(1100px 520px at 6% -10%, rgba(37, 99, 235, 0.07), transparent 62%),
+      radial-gradient(900px 460px at 98% -8%, rgba(220, 38, 38, 0.05), transparent 64%),
+      radial-gradient(760px 420px at 50% 112%, rgba(5, 150, 105, 0.05), transparent 66%);
+    background-attachment: fixed;
+    font-feature-settings: 'cv11', 'ss01';
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background-color: #bfdbfe;
+    color: #0b0f14;
+  }
+
+  \
+ :focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .panel {
+    @apply rounded-2xl border border-slate-200 bg-white shadow-panel;
+    transition:
+      box-shadow 220ms ease,
+      border-color 220ms ease;
+  }
+
+  @media (hover: hover) {
+    .panel:hover {
+      border-color: #dbe2ec;
+      box-shadow: 0 1px 2px rgba(11, 15, 20, 0.05), 0 18px 38px -26px rgba(11, 15, 20, 0.4);
+    }
+  }
+
+  .panel-head {
+    @apply flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3;
+  }
+
+  .eyebrow {
+    @apply font-mono text-[10px] font-medium uppercase tracking-[0.16em] text-ink-400;
+  }
+
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs font-semibold leading-none transition-[background-color, border-color, color, box-shadow, transform] duration-150 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-inherit;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
+
+  .btn-critical {
+    @apply border-critical bg-critical text-white hover:border-critical-deep hover:bg-critical-deep;
+  }
+
+  .btn-cobalt {
+    @apply border-telemetry bg-telemetry text-white hover:border-telemetry-deep hover:bg-telemetry-deep;
+  }
+
+  .btn-emerald {
+    @apply border-safe bg-safe text-white hover:border-safe-deep hover:bg-safe-deep;
+  }
+
+  .btn-ghost {
+    @apply border-slate-200 bg-white text-ink-700 hover:border-slate-300 hover:bg-slate-50;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-ink-600 transition-colors;
+  }
+
+  .field {
+    @apply w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-ink-800 placeholder:text-ink-300 transition-colors focus:border-telemetry focus:outline-none focus:ring-2 focus:ring-telemetry/15;
+  }
+
+  .stat-label {
+    @apply font-mono text-[10px] uppercase tracking-[0.14em] text-ink-400;
+  }
+
+  .hairline {
+    @apply border-slate-200;
+  }
+}
+
+@layer utilities {
+  .font-kn {
+    font-family: 'Noto Sans Kannada', 'Nirmala UI', 'Tunga', 'Noto Sans', sans-serif;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: #cbd5e1 transparent;
+  }
+
+  .scroll-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .scroll-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scroll-thin::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 999px;
+  }
+
+  .scroll-thin::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+  }
+
+  .grid-fade {
+    background-image:
+      linear-gradient(to right, rgba(11, 15, 20, 0.055) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(11, 15, 20, 0.055) 1px, transparent 1px);
+    background-size: 44px 44px;
+    -webkit-mask-image: radial-gradient(ellipse 90% 75% at 50% 20%, #000 35%, transparent 78%);
+    mask-image: radial-gradient(ellipse 90% 75% at 50% 20%, #000 35%, transparent 78%);
+  }
+
+  .scanlines {
+    background-image: repeating-linear-gradient(to bottom,
+        rgba(255, 255, 255, 0.5) 0px,
+        rgba(255, 255, 255, 0.5) 1px,
+        transparent 1px,
+        transparent 4px);
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+/* SVG radar pulse — transform-box keeps the origin inside the marker itself. */
+@keyframes svgPulse {
+  0% {
+    transform: scale(0.55);
+    opacity: 0.85;
+  }
+
+  70%,
+  100% {
+    transform: scale(2.3);
+    opacity: 0;
+  }
+}
+
+.pulse-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: svgPulse 2.6s cubic-bezier(0.2, 0.6, 0.4, 1) infinite;
+}
+
+.pulse-ring-fast {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: svgPulse 1.35s cubic-bezier(0.2, 0.6, 0.4, 1) infinite;
+}
+
+/* Ticker tape divider used in the mission header. */
+.tape {
+  background-image: repeating-linear-gradient(135deg, #dc2626 0 8px, transparent 8px 16px);
+  animation: tapeScroll 0.9s linear infinite;
+}
+
+@keyframes tapeScroll {
+  to {
+    background-position: 22.6px 0;
+  }
+}
+
+/* Settings drawer slide-in */
+@keyframes sheetIn {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.sheet-in {
+  animation: sheetIn 240ms cubic-bezier(0.2, 0.7, 0.3, 1) both;
+}
+
+/* Comfortable vs compact layout density */
+html[data-density='compact'] .panel-head {
+  padding-top: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
+html[data-density='compact'] .eyebrow,
+html[data-density='compact'] .stat-label {
+  font-size: 9px;
+}
+
+/* Elder-friendly extra-large text: zoom scales px-based labels too. */
+html[data-large-text='true'] body {
+  zoom: 1.12;
+}
+
+@supports not (zoom: 1) {
+  html[data-large-text='true'] {
+    font-size: 18px;
+  }
+}
+
+/* High-contrast alert banners and controls */
+html[data-contrast='high'] .panel,
+html[data-contrast='high'] .chip {
+  border-color: #94a3b8;
+}
+
+html[data-contrast='high'] .eyebrow,
+html[data-contrast='high'] .stat-label {
+  color: #334155;
+}
+
+html[data-contrast='high'] .btn {
+  border-width: 1.5px;
+}
+
+/* Motion preference */
+html.motion-off *,
+html.motion-off *::before,
+html.motion-off *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+html.motion-off .tape {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .pulse-ring,
+  .pulse-ring-fast,
+  .animate-sweep,
+  .animate-pulseRing,
+  .animate-blink,
+  .tape {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
