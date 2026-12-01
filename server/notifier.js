@@ -7,11 +7,13 @@ import fs from 'node:fs'
 import { join } from 'node:path'
 import { decryptPII, extractTenDigitIndian, maskPhone, normalizePhone } from './security.js'
 
-function loadDotEnvOnce() {
+const ENV_PATH = join(process.cwd(), '.env')
+
+function parseEnvFile() {
+  const map = {}
   try {
-    const envPath = join(process.cwd(), '.env')
-    if (!fs.existsSync(envPath)) return
-    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/)
+    if (!fs.existsSync(ENV_PATH)) return map
+    const lines = fs.readFileSync(ENV_PATH, 'utf8').split(/\r?\n/)
     for (const line of lines) {
       const trimmed = line.trim()
       if (!trimmed || trimmed.startsWith('#')) continue
@@ -22,19 +24,60 @@ function loadDotEnvOnce() {
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
         val = val.slice(1, -1)
       }
-      if (!process.env[key]) {
-        process.env[key] = val
-      }
+      map[key] = val
     }
   } catch {
-    /* ignore env read errors */
+    /* ignore */
+  }
+  return map
+}
+
+function loadDotEnv(force = false) {
+  const map = parseEnvFile()
+  for (const [k, v] of Object.entries(map)) {
+    if (force || !process.env[k]) {
+      process.env[k] = v
+    }
   }
 }
 
-loadDotEnvOnce()
+loadDotEnv()
+
+export function saveProviderConfig(patch = {}) {
+  const current = parseEnvFile()
+  const allowedKeys = [
+    'FAST2SMS_API_KEY',
+    'TWILIO_ACCOUNT_SID',
+    'TWILIO_AUTH_TOKEN',
+    'TWILIO_FROM_NUMBER',
+    'NTFY_TOPIC',
+    'ALERT_WEBHOOK_URL',
+  ]
+
+  for (const key of allowedKeys) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) {
+      const val = String(patch[key] ?? '').trim()
+      if (val === '') {
+        delete current[key]
+        delete process.env[key]
+      } else {
+        current[key] = val
+        process.env[key] = val
+      }
+    }
+  }
+
+  const lines = [
+    '# KavachPing Live Notification Providers (auto-saved, gitignored)',
+    ...Object.entries(current).map(([k, v]) => `${k}=${JSON.stringify(v)}`),
+  ]
+  fs.writeFileSync(ENV_PATH, `${lines.join('\n')}\n`, { mode: 0o600 })
+  loadDotEnv(true)
+  return getProviderStatus()
+}
 
 export function getProviderStatus() {
-  loadDotEnvOnce()
+  loadDotEnv()
   const providers = []
   if (process.env.FAST2SMS_API_KEY) providers.push('Fast2SMS')
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER) {
@@ -45,12 +88,18 @@ export function getProviderStatus() {
 
   return {
     liveCarrierEnabled: providers.length > 0,
-    providers: providers.length > 0 ? providers : ['Offline Local Mesh Log + Web Push'],
+    providers: providers.length > 0 ? providers : ['Offline Mesh Queue Only'],
+    configured: {
+      hasFast2Sms: Boolean(process.env.FAST2SMS_API_KEY),
+      hasTwilio: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER),
+      ntfyTopic: process.env.NTFY_TOPIC || '',
+      webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
+    },
   }
 }
 
 export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, message, metadata = {} }) {
-  loadDotEnvOnce()
+  loadDotEnv()
   const rawPhone = decryptPII(toPhoneEncryptedOrPlain)
   const phoneE164 = normalizePhone(rawPhone)
   const phone10 = extractTenDigitIndian(rawPhone)
@@ -59,6 +108,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
   if (!phoneE164) {
     return {
       ok: false,
+      liveDelivered: false,
       channel: 'NONE',
       provider: 'NONE',
       delivery_status: 'INVALID_PHONE',
@@ -91,7 +141,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
         provider: 'Fast2SMS',
         channel: 'SMS',
         ok: Boolean(resp.ok && json.return !== false),
-        detail: json.message?.[0] || `HTTP ${resp.status}`,
+        detail: Array.isArray(json.message) ? json.message.join(', ') : (json.message || `HTTP ${resp.status}`),
       })
     } catch (err) {
       results.push({ provider: 'Fast2SMS', channel: 'SMS', ok: false, detail: err.message })
@@ -138,7 +188,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
           Priority: metadata.severity === 'CRITICAL' ? 'urgent' : 'high',
           Tags: 'warning,shield',
         },
-        body: `[To: ${masked}] ${message}`,
+        body: `[Target: ${masked}] ${message}`,
       })
       results.push({
         provider: 'ntfy.sh',
@@ -181,6 +231,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
   if (succeeded) {
     return {
       ok: true,
+      liveDelivered: true,
       channel: succeeded.channel,
       provider: succeeded.provider,
       delivery_status: 'DELIVERED_EXTERNAL',
@@ -191,10 +242,13 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
 
   return {
     ok: true,
+    liveDelivered: false,
     channel: 'LOCAL_MESH_SMS_QUEUE',
-    provider: results.length > 0 ? results.map((r) => `${r.provider} (${r.detail})`).join(', ') : 'Offline Mesh Queue',
-    delivery_status: results.length > 0 ? 'FALLBACK_QUEUED_LOCAL' : 'QUEUED_LOCAL_MESH',
+    provider: results.length > 0 ? results.map((r) => `${r.provider}: ${r.detail}`).join(' | ') : 'Offline Mesh Queue',
+    delivery_status: results.length > 0 ? 'EXTERNAL_FAILED_LOGGED_LOCAL' : 'QUEUED_LOCAL_MESH',
     recipient_masked: masked,
-    detail: 'Recorded locally & dispatched over Web Push / SSE. Add Fast2SMS, Twilio, ntfy, or GSM Gateway URL in .env for carrier SMS.',
+    detail: results.length > 0
+      ? results.map((r) => `${r.provider} failed (${r.detail})`).join('; ')
+      : 'No live SMS/Push gateway configured yet. Add ntfy topic, Fast2SMS, Twilio, or Android SMS Gateway.',
   }
 }

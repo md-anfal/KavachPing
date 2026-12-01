@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CheckCircle2, Lock, Phone, Plus, Send, Trash2 } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Lock, Phone, Plus, Send, Settings2, Trash2 } from 'lucide-react'
 import { api } from '../../lib/api'
 import { useT } from '../../lib/settings'
 
@@ -7,11 +7,18 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
   const t = useT()
   const [recipients, setRecipients] = useState([])
   const [logs, setLogs] = useState([])
-  const [providers, setProviders] = useState({ liveCarrierEnabled: false, providers: [] })
+  const [providers, setProviders] = useState({ liveCarrierEnabled: false, providers: [], configured: {} })
   const [label, setLabel] = useState('')
   const [phone, setPhone] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
+  // Live gateway setup form
+  const [showGatewaySetup, setShowGatewaySetup] = useState(false)
+  const [ntfyTopic, setNtfyTopic] = useState('')
+  const [fast2SmsKey, setFast2SmsKey] = useState('')
+  const [webhookUrl, setWebhookUrl] = useState('')
+  const [gatewaySaved, setGatewaySaved] = useState(false)
 
   const loadData = useCallback(async () => {
     try {
@@ -20,7 +27,11 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
         api.getNotificationLogs(),
       ])
       if (recRes?.recipients) setRecipients(recRes.recipients)
-      if (recRes?.providers) setProviders(recRes.providers)
+      if (recRes?.providers) {
+        setProviders(recRes.providers)
+        setNtfyTopic(recRes.providers.configured?.ntfyTopic || '')
+        setWebhookUrl(recRes.providers.configured?.webhookUrl || '')
+      }
       if (logRes?.logs) setLogs(logRes.logs.slice(0, 4))
     } catch {
       /* ignore when unauthenticated */
@@ -54,12 +65,50 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
     loadData()
   }
 
+  const handleSaveGateway = async (e) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const patch = {
+        NTFY_TOPIC: ntfyTopic.trim(),
+        ALERT_WEBHOOK_URL: webhookUrl.trim(),
+      }
+      if (fast2SmsKey.trim()) {
+        patch.FAST2SMS_API_KEY = fast2SmsKey.trim()
+      }
+      const res = await api.saveNotificationConfig(patch)
+      if (res?.providers) setProviders(res.providers)
+      setFast2SmsKey('')
+      setGatewaySaved(true)
+      setTimeout(() => setGatewaySaved(false), 3000)
+      onNotify?.(`Live gateway saved: ${res.providers?.providers?.join(', ')}`, 'safe', 'GATEWAY UPDATED')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleTestAll = async () => {
     setBusy(true)
     try {
       const res = await api.testRecipients()
       await loadData()
-      onNotify?.(`Test alert dispatched to ${res.count} locality phone(s).`, 'safe', 'PHONE TEST SENT')
+      if ((res.live_delivered_count || 0) > 0) {
+        onNotify?.(
+          `Delivered live alert to ${res.live_delivered_count}/${res.count} phone(s) via ${res.providers?.providers?.join(', ')}.`,
+          'safe',
+          'PHONE NOTIFIED',
+        )
+      } else {
+        setShowGatewaySetup(true)
+        onNotify?.(
+          'Logged in local offline queue only (no live SMS/Push gateway configured yet). Add ntfy topic or Fast2SMS key below.',
+          'warn',
+          'OFFLINE QUEUE ONLY',
+        )
+      }
     } catch (err) {
       setError(err.message)
     } finally {
@@ -81,6 +130,106 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
           <Lock className="w-3 h-3" /> AES-256-GCM
         </span>
       </header>
+
+      {/* Honest Gateway Status Banner */}
+      {!providers.liveCarrierEnabled ? (
+        <div className="rounded-xl border border-caution-amber bg-caution-tint p-3 text-xs text-on-caution-tint flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Local Offline Queue Only — Phone Won&apos;t Ring Yet</p>
+              <p className="mt-0.5 opacity-90">
+                Laptops need an SMS/Push gateway to notify physical phones. Click Setup to connect free <strong>ntfy</strong> push or <strong>Fast2SMS</strong>.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowGatewaySetup((v) => !v)}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-light-on-surface text-white font-semibold text-[11px]"
+          >
+            Setup
+          </button>
+        </div>
+      ) : (
+        <div className="rounded-xl border border-safe-emerald bg-safe-tint px-3 py-2 text-xs text-on-safe-tint flex items-center justify-between gap-2">
+          <span className="font-semibold">
+            Live Gateway Active: {providers.providers?.join(', ')}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowGatewaySetup((v) => !v)}
+            className="underline font-semibold text-[11px]"
+          >
+            Configure
+          </button>
+        </div>
+      )}
+
+      {/* Expandable Live Phone Gateway Configuration */}
+      {showGatewaySetup && (
+        <form onSubmit={handleSaveGateway} className="rounded-xl border border-light-outline-variant bg-light-surface-container-low p-3.5 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-headline font-bold text-light-on-surface flex items-center gap-1.5">
+              <Settings2 className="w-3.5 h-3.5 text-light-primary" /> Live Phone Delivery Setup (Saved in .env)
+            </span>
+          </div>
+
+          <label className="block">
+            <span className="font-semibold text-light-on-surface">
+              1. Free Instant Phone Push (ntfy.sh topic — install ntfy app on your phone &amp; subscribe)
+            </span>
+            <input
+              type="text"
+              value={ntfyTopic}
+              onChange={(e) => setNtfyTopic(e.target.value)}
+              placeholder="e.g. kavachping-anfal-7338656151"
+              className="mt-1 w-full min-h-[36px] px-3 rounded-lg border border-light-outline-variant bg-white font-mono text-xs"
+            />
+          </label>
+
+          <label className="block">
+            <span className="font-semibold text-light-on-surface">
+              2. Real India SMS via Fast2SMS API Key {providers.configured?.hasFast2Sms ? '(Configured)' : '(Optional)'}
+            </span>
+            <input
+              type="password"
+              value={fast2SmsKey}
+              onChange={(e) => setFast2SmsKey(e.target.value)}
+              placeholder={providers.configured?.hasFast2Sms ? 'Leave blank to keep existing key' : 'Paste Fast2SMS API key'}
+              className="mt-1 w-full min-h-[36px] px-3 rounded-lg border border-light-outline-variant bg-white font-mono text-xs"
+            />
+          </label>
+
+          <label className="block">
+            <span className="font-semibold text-light-on-surface">
+              3. Local Android SMS Gateway / Webhook URL (Optional)
+            </span>
+            <input
+              type="url"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder="http://192.168.1.50:8080/send-sms"
+              className="mt-1 w-full min-h-[36px] px-3 rounded-lg border border-light-outline-variant bg-white font-mono text-xs"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            {gatewaySaved ? (
+              <span className="text-on-safe-tint font-semibold">Saved to .env! Now click Send Test Alert.</span>
+            ) : (
+              <span className="text-light-on-surface-variant text-[11px]">Keys are stored only on your local server (.env).</span>
+            )}
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-3.5 py-1.5 rounded-lg bg-light-primary text-light-on-primary font-semibold"
+            >
+              Save Gateway
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Active Masked Phone Numbers */}
       <div className="space-y-1.5">
@@ -143,7 +292,7 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-light-outline-variant">
         <span className="font-mono text-[10px] text-light-on-surface-variant">
-          Gateway: {providers.providers?.join(', ') || 'Offline Mesh Queue'}
+          {providers.providers?.join(', ') || 'Offline Mesh Queue'}
         </span>
         <button
           type="button"
@@ -162,10 +311,12 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
           {logs.map((l) => (
             <div key={l.dispatch_id} className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-light-on-surface-variant bg-light-surface-container-low px-2.5 py-1.5 rounded-lg">
               <span className="inline-flex items-center gap-1 truncate">
-                <CheckCircle2 className="w-3 h-3 text-safe-emerald shrink-0" />
-                {l.recipient_masked} · {l.event_type}
+                <CheckCircle2 className={`w-3 h-3 shrink-0 ${l.delivery_status === 'DELIVERED_EXTERNAL' ? 'text-safe-emerald' : 'text-caution-amber'}`} />
+                {l.recipient_masked} · {l.provider}
               </span>
-              <span className="shrink-0 text-[9.5px] font-semibold text-light-primary">{l.delivery_status}</span>
+              <span className={`shrink-0 text-[9.5px] font-semibold ${l.delivery_status === 'DELIVERED_EXTERNAL' ? 'text-on-safe-tint' : 'text-on-caution-tint'}`}>
+                {l.delivery_status}
+              </span>
             </div>
           ))}
         </div>

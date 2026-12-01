@@ -171,6 +171,12 @@ export const api = {
     }),
 
   getNotificationLogs: () => request('/notifications/logs'),
+  getNotificationConfig: () => request('/notifications/config'),
+  saveNotificationConfig: (data) =>
+    request('/notifications/config', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 
   triggerEsp32Event: (data) =>
     request('/esp32/event', {

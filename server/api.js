@@ -12,7 +12,7 @@ import {
   verifyPassword,
   verifySessionToken,
 } from './security.js'
-import { dispatchPhoneAlert, getProviderStatus } from './notifier.js'
+import { dispatchPhoneAlert, getProviderStatus, saveProviderConfig } from './notifier.js'
 import { addSseClient, broadcastSse } from './stream.js'
 
 function sendJson(res, status, data) {
@@ -143,6 +143,8 @@ async function notifyLocalityPhones(db, { deptId, nodeId, eventType, title, mess
       channel: res.channel,
       provider: res.provider,
       delivery_status: res.delivery_status,
+      liveDelivered: Boolean(res.liveDelivered),
+      detail: res.detail,
       created_at: now,
     })
   }
@@ -589,10 +591,34 @@ export async function handleApiRequest(req, res) {
         message: 'KavachPing Verification: Your locality phone alert line is active for Sector 04 landslide & SOS dispatches.',
         severity: 'INFO',
       })
-      return sendJson(res, 200, { ok: true, count: dispatches.length, dispatches, providers: getProviderStatus() })
+      const liveCount = dispatches.filter((d) => d.liveDelivered).length
+      return sendJson(res, 200, {
+        ok: true,
+        count: dispatches.length,
+        live_delivered_count: liveCount,
+        dispatches,
+        providers: getProviderStatus(),
+      })
     }
 
-    // 13. Notification Dispatch Logs
+    // 13. Notification Gateway Configuration & Dispatch Logs
+    if (pathname === '/api/notifications/config' && method === 'GET') {
+      if (!auth || auth.role !== 'officer') {
+        return sendJson(res, 401, { error: 'Officer authentication required.' })
+      }
+      return sendJson(res, 200, { providers: getProviderStatus() })
+    }
+
+    if (pathname === '/api/notifications/config' && method === 'POST') {
+      if (!auth || auth.role !== 'officer') {
+        return sendJson(res, 401, { error: 'Officer authentication required.' })
+      }
+      const body = await readBody(req)
+      const status = saveProviderConfig(body)
+      addAuditLog(db, 'GATEWAY_CONFIG', auth.login_id, 'officer', `Updated live phone notification gateway (${status.providers.join(', ')})`)
+      return sendJson(res, 200, { ok: true, providers: status })
+    }
+
     if (pathname === '/api/notifications/logs' && method === 'GET') {
       if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
       const deptId = auth.dept_id || auth.assigned_fire_dept_id || 'FD-SEC-04'

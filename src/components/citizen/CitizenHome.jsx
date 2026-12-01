@@ -49,17 +49,31 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
   }, [houseId, profile.assigned_fire_dept_id])
 
   useEffect(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {})
+    }
     refreshHouseData()
+    const notifyBrowser = (title, body) => {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+        try {
+          new Notification(title, { body })
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     const unsub = subscribeStream(profile.assigned_fire_dept_id, {
-      landslide_alert: () => {
+      landslide_alert: (evt) => {
         ensureAudio()
         playAlarm('collapse')
+        notifyBrowser('KavachPing Landslide Alert', evt.message_en || 'Evacuate immediately to nearest shelter.')
         refreshHouseData()
       },
       house_status: () => refreshHouseData(),
-      alert_broadcast: () => {
+      alert_broadcast: (evt) => {
         ensureAudio()
         playBroadcast()
+        notifyBrowser('KavachPing Advisory', evt.message_en || 'New emergency advisory received.')
         refreshHouseData()
       },
       esp32_telemetry: () => refreshHouseData(),
