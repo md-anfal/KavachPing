@@ -1,93 +1,60 @@
 import { useMemo, useState } from 'react'
-import {
-  AlertTriangle,
-  BatteryMedium,
-  CheckCircle2,
-  Filter,
-  Flame,
-  Lock,
-  Megaphone,
-  Radio,
-  Search,
-  ShieldAlert,
-} from 'lucide-react'
+import { Search } from 'lucide-react'
 import { useT } from '../../lib/settings'
-import { imuState, micState, nodeStatus } from '../../lib/sim'
 
-export default function NodeRail({ nodes, selectedId, onSelect, rssiFor, deptId }) {
+export default function NodeRail({ nodes, selectedId, onSelect, rssiFor }) {
   const t = useT()
-  const [filter, setFilter] = useState('ALL') // 'ALL' | 'CRITICAL' | 'GAS' | 'SAFE'
+  const [filter, setFilter] = useState('ALL')
   const [search, setSearch] = useState('')
-
-  const online = nodes.filter((node) => node.battery > 10).length
-  const alerted = nodes.reduce((sum, node) => sum + (node.alerted ? 1 : 0), 0)
 
   const filteredNodes = useMemo(() => {
     return nodes.filter((node) => {
-      // Status filter
-      if (filter === 'CRITICAL') {
-        const isCrit = node.hazard === 'collapse' || node.sensor_status === 'COLLAPSE_ALERT' || node.sensor_status === 'CITIZEN_SOS'
-        if (!isCrit) return false
-      } else if (filter === 'GAS') {
-        const isGas = node.hazard === 'gas' || node.sensor_status === 'GAS_ALERT'
-        if (!isGas) return false
-      } else if (filter === 'SAFE') {
-        const isSafe = (node.hazard === 'none' || !node.hazard) && (!node.sensor_status || node.sensor_status === 'SAFE')
-        if (!isSafe) return false
+      const st = node.sensor_status || 'SAFE'
+      if (filter === 'CRITICAL' && !['COLLAPSE_ALERT', 'CITIZEN_SOS', 'LANDSLIDE_ALERT'].includes(st) && node.hazard !== 'collapse') {
+        return false
       }
-
-      // Search filter
+      if (filter === 'GAS' && st !== 'GAS_ALERT' && node.hazard !== 'gas') {
+        return false
+      }
+      if (filter === 'SAFE' && st !== 'SAFE') {
+        return false
+      }
       if (search.trim()) {
         const s = search.toLowerCase()
-        const matchId = (node.id || '').toLowerCase().includes(s)
-        const matchHouseId = (node.house_id || '').toLowerCase().includes(s)
-        const matchName = (node.name || node.head_of_household || '').toLowerCase().includes(s)
-        const matchLandmark = (node.landmark || node.address_landmark || '').toLowerCase().includes(s)
-        const matchPhone = (node.phone_number || '').toLowerCase().includes(s)
-        if (!matchId && !matchHouseId && !matchName && !matchLandmark && !matchPhone) return false
+        const hay = `${node.id} ${node.house_id || ''} ${node.name || ''} ${node.address_landmark || ''}`.toLowerCase()
+        if (!hay.includes(s)) return false
       }
-
       return true
     })
   }, [nodes, filter, search])
 
   return (
-    <div className="panel overflow-hidden">
-      {/* Header */}
-      <div className="flex items-start justify-between gap-2 px-4 pb-2.5 pt-3.5 border-b border-slate-100">
-        <div>
-          <p className="eyebrow">{deptId ? `STATION SCOPE: ${deptId}` : t('rail.eyebrow')}</p>
-          <h2 className="mt-0.5 font-display text-sm font-bold tracking-tight text-ink-900">
-            Covered Houses &amp; Nodes ({nodes.length})
-          </h2>
-        </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-safe-ring bg-safe-soft px-2 py-1 font-mono text-[9px] font-semibold uppercase tracking-wide text-safe-deep">
-          <span className="h-1.5 w-1.5 rounded-full bg-safe" />
-          {t('rail.online', { online, total: nodes.length })}
+    <section className="bg-light-surface-container-lowest rounded-2xl border border-light-outline-variant p-5 shadow-panel flex flex-col gap-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="font-headline text-lg font-bold text-light-on-surface">{t('rail.title')}</h2>
+        <span className="font-mono text-xs px-2.5 py-1 rounded-full bg-light-surface-container-low text-light-on-surface-variant tabular-nums font-semibold">
+          {nodes.length} / {nodes.length}
         </span>
       </div>
 
-      {/* Filter Tabs & Search Box */}
-      <div className="p-3 border-b border-slate-100 bg-slate-50/70 space-y-2">
-        {/* Search */}
+      {/* Search + Quick Filter */}
+      <div className="space-y-2">
         <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-ink-300" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-light-outline" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search covered houses..."
-            className="w-full rounded-md border border-slate-200 bg-white py-1 pl-7 pr-2 text-[11px] text-ink-800 placeholder:text-ink-400 focus:border-telemetry focus:outline-none"
+            placeholder={t('rail.search')}
+            className="w-full rounded-xl border border-light-outline-variant bg-light-surface-container-low py-1.5 pl-8 pr-3 text-xs text-light-on-surface placeholder:text-light-outline focus:border-light-primary focus:bg-white focus:outline-none"
           />
         </div>
-
-        {/* Filter Chips */}
-        <div className="flex flex-wrap gap-1 text-[10px] font-mono">
+        <div className="flex flex-wrap gap-1">
           {[
-            { id: 'ALL', label: `All (${nodes.length})` },
-            { id: 'CRITICAL', label: 'Critical/SOS', tone: 'text-critical-deep' },
-            { id: 'GAS', label: 'Gas Warning', tone: 'text-warn-deep' },
-            { id: 'SAFE', label: 'Safe', tone: 'text-safe-deep' },
+            { id: 'ALL', label: t('rail.all', { count: nodes.length }) },
+            { id: 'CRITICAL', label: t('rail.critical') },
+            { id: 'GAS', label: t('rail.gas') },
+            { id: 'SAFE', label: t('rail.safe') },
           ].map((tab) => {
             const active = filter === tab.id
             return (
@@ -95,10 +62,10 @@ export default function NodeRail({ nodes, selectedId, onSelect, rssiFor, deptId 
                 key={tab.id}
                 type="button"
                 onClick={() => setFilter(tab.id)}
-                className={`rounded px-2 py-0.5 font-semibold transition-colors ${
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors ${
                   active
-                    ? 'bg-ink-900 text-white'
-                    : 'bg-white border border-slate-200 text-ink-600 hover:border-slate-300'
+                    ? 'bg-light-primary text-light-on-primary'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant hover:text-light-on-surface'
                 }`}
               >
                 {tab.label}
@@ -108,87 +75,64 @@ export default function NodeRail({ nodes, selectedId, onSelect, rssiFor, deptId 
         </div>
       </div>
 
-      {/* Node Cards List */}
-      <div className="scroll-thin grid gap-2 overflow-y-auto px-3 py-3 sm:grid-cols-2 xl:max-h-[calc(100vh-19rem)] xl:grid-cols-1">
-        {filteredNodes.length === 0 ? (
-          <p className="py-6 text-center text-[11px] font-mono text-ink-400">
-            No houses matching current filter.
-          </p>
-        ) : (
-          filteredNodes.map((node) => {
-            const status = nodeStatus(node)
-            const selected = node.id === selectedId
-            const critical = status.key === 'collapse' || node.sensor_status === 'CITIZEN_SOS'
+      {/* Node Cards */}
+      <div className="flex flex-col gap-2 max-h-[540px] overflow-y-auto scroll-thin pr-0.5">
+        {filteredNodes.map((node) => {
+          const st = node.sensor_status || 'SAFE'
+          const isCrit = ['COLLAPSE_ALERT', 'CITIZEN_SOS', 'LANDSLIDE_ALERT'].includes(st) || node.hazard === 'collapse'
+          const isGas = st === 'GAS_ALERT' || node.hazard === 'gas'
+          const isLocked = st === 'RESCUE_DISPATCHED' || node.locked
+          const selected = node.id === selectedId
 
-            return (
-              <button
-                key={node.id}
-                type="button"
-                onClick={() => onSelect(node.id)}
-                aria-pressed={selected}
-                className={`w-full rounded-xl border p-2.5 text-left transition-all duration-150 ${
-                  selected
-                    ? 'border-telemetry bg-white shadow-lift ring-1 ring-telemetry/25'
-                    : 'border-slate-200 bg-white hover:border-slate-300 hover:shadow-soft'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 font-mono text-[10px] font-bold tracking-tight text-ink-500">
+          const cardTone = isCrit
+            ? 'bg-critical-tint border-critical-red'
+            : isGas
+            ? 'bg-caution-tint border-caution-amber'
+            : isLocked
+            ? 'bg-light-primary-container/50 border-light-primary'
+            : 'bg-light-surface-container-lowest border-light-outline-variant hover:border-light-primary'
+
+          const badgeTone = isCrit
+            ? 'bg-light-error text-light-on-error'
+            : isGas
+            ? 'bg-caution-amber text-light-on-surface'
+            : isLocked
+            ? 'bg-light-primary text-light-on-primary'
+            : 'bg-safe-tint text-on-safe-tint'
+
+          return (
+            <button
+              key={node.id}
+              type="button"
+              onClick={() => onSelect(node.id)}
+              className={`rounded-xl border p-3.5 text-left flex flex-col gap-1.5 transition-all ${cardTone} ${
+                selected ? 'ring-2 ring-light-primary/40 shadow-sm' : ''
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface">
                     {node.id}
-                    {node.house_id && <span className="text-[9px] text-ink-400">({node.house_id})</span>}
-                    {node.alerted && <Megaphone className="h-3 w-3 text-warn" aria-label="Alert broadcast received" />}
-                    {node.locked && <Lock className="h-3 w-3 text-safe" aria-label="Rescue LED active" />}
                   </span>
-                  <span
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[8.5px] font-semibold uppercase tracking-wide ${status.badge}`}
-                  >
-                    <span
-                      className={`h-1 w-1 rounded-full ${critical ? 'animate-pulse' : ''}`}
-                      style={{ backgroundColor: status.hex }}
-                    />
-                    {node.sensor_status || status.label}
+                  <span className="font-headline text-sm font-bold text-light-on-surface truncate">
+                    {node.head_of_household || node.name}
                   </span>
                 </div>
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${badgeTone}`}>
+                  {st}
+                </span>
+              </div>
 
-                <p className="mt-1 truncate text-[12.5px] font-semibold leading-snug text-ink-900">
-                  {node.name || node.head_of_household}
-                </p>
-
-                {node.vulnerability && (
-                  <p className="mt-0.5 truncate text-[10.5px] text-amber-800">
-                    {node.vulnerability}
-                  </p>
-                )}
-
-                <div className="mt-1.5 flex items-center gap-2.5 font-mono text-[9.5px] text-ink-400">
-                  <span className="flex items-center gap-1">
-                    <Radio className="h-3 w-3 text-ink-300" />
-                    {rssiFor(node)} dBm
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <BatteryMedium className="h-3 w-3 text-ink-300" />
-                    {node.battery}%
-                  </span>
-                  <span className="ml-auto">{node.distance} m</span>
-                </div>
-
-                <p className="mt-1 truncate font-mono text-[8.5px] uppercase tracking-[0.02em] text-ink-300">
-                  {imuState(node.telemetry)} · {micState(node.telemetry)}
-                </p>
-              </button>
-            )
-          })
-        )}
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-light-on-surface-variant truncate">{node.address_landmark || node.vulnerability}</span>
+                <span className="font-mono text-[11px] text-light-on-surface-variant tabular-nums shrink-0">
+                  {rssiFor(node)} dBm
+                </span>
+              </div>
+            </button>
+          )
+        })}
       </div>
-
-      {/* Footer */}
-      <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-canvas-sunken px-3 py-2 font-mono text-[9px] uppercase tracking-[0.06em] text-ink-400">
-        <span className="flex items-center gap-1.5">
-          <span className="h-1.5 w-1.5 rounded-full bg-safe" />
-          Scoped to Station Coverage
-        </span>
-        <span>{t('rail.alerted', { count: alerted })}</span>
-      </div>
-    </div>
+    </section>
   )
 }

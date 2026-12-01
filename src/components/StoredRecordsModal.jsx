@@ -19,11 +19,13 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState(null)
+  const [authError, setAuthError] = useState('')
   const [viewMode, setViewMode] = useState('cards') // 'cards' | 'json'
   const [scopeDept, setScopeDept] = useState(deptId)
 
   const fetchData = async () => {
     setLoading(true)
+    setAuthError('')
     try {
       const res = await api.lookupStoredRecords({
         table: activeTable,
@@ -32,7 +34,7 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
       })
       setData(res)
     } catch (err) {
-      console.error('Failed to query database records:', err)
+      setAuthError(err.message || 'Authentication required to inspect encrypted records.')
     } finally {
       setLoading(false)
     }
@@ -108,6 +110,7 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
             {[
               { id: 'houses_citizens', label: 'Houses & Citizens', icon: Home },
               { id: 'phone_reminders_and_alerts', label: 'Phone Reminders & Broadcasts', icon: BellRing },
+              { id: 'notification_dispatch_log', label: 'Phone Dispatch Log', icon: ShieldCheck },
               { id: 'fire_departments', label: 'Fire Departments', icon: Building2 },
               { id: 'audit_logs', label: 'Audit Trail Logs', icon: FileText },
             ].map((tab) => {
@@ -173,7 +176,15 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
             </div>
           )}
 
-          {!loading && records.length === 0 && (
+          {!loading && authError && (
+            <div className="flex flex-col items-center justify-center py-12 text-center">
+              <ShieldCheck className="h-10 w-10 text-light-primary" />
+              <p className="mt-2 font-display text-[14px] font-bold text-ink-800">Citizen Data Protected</p>
+              <p className="mt-1 max-w-md text-xs text-ink-500">{authError}</p>
+            </div>
+          )}
+
+          {!loading && !authError && records.length === 0 && (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Database className="h-10 w-10 text-slate-300" />
               <p className="mt-2 font-display text-[14px] font-bold text-ink-700">No records found matching query</p>
@@ -336,6 +347,28 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
                           <span className="font-semibold text-ink-800">{dept.contact_number}</span>
                         </div>
                       </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {activeTable === 'notification_dispatch_log' && (
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
+                  {records.map((d) => (
+                    <div key={d.dispatch_id} className="flex flex-wrap items-start justify-between gap-2 p-3 text-[11px]">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
+                            {d.event_type}
+                          </span>
+                          <span className="font-mono text-[10px] font-bold text-telemetry-deep">{d.recipient_masked}</span>
+                          <span className="font-mono text-[9px] text-ink-400">{d.channel} · {d.provider}</span>
+                        </div>
+                        <p className="mt-1 text-ink-800">{d.message_preview}</p>
+                      </div>
+                      <span className="rounded-full bg-safe-soft px-2 py-0.5 font-mono text-[9px] font-bold text-safe-deep">
+                        {d.delivery_status}
+                      </span>
                     </div>
                   ))}
                 </div>

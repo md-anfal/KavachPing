@@ -1,19 +1,6 @@
-import { useEffect, useState } from 'react'
-import {
-  BellRing,
-  CheckCircle2,
-  Flame,
-  Megaphone,
-  Radio,
-  Send,
-  ShieldAlert,
-  Smartphone,
-  Users,
-} from 'lucide-react'
-import { ALERT_TYPES, RADIUS_OPTIONS } from '../../lib/data'
+import { useState } from 'react'
+import { Megaphone, Smartphone } from 'lucide-react'
 import { useT } from '../../lib/settings'
-import { fmtAgo } from '../../lib/sim'
-import CitizenPortal from '../CitizenPortal'
 
 export default function BroadcastCard({
   nodes,
@@ -26,191 +13,139 @@ export default function BroadcastCard({
   onMessages,
   onBroadcast,
   onPreview,
-  lastBroadcast,
-  ack,
-  onAck,
-  deptId,
-  zoneName,
 }) {
   const t = useT()
+  const [targetScope, setTargetScope] = useState('ALL')
 
-  // Target mode: "ALL" (all covered houses in this dept) vs "SINGLE" (only selectedNode)
-  const [targetScope, setTargetScope] = useState('ALL') // 'ALL' | 'SINGLE'
-
-  const customAlertTypes = [
+  const templates = [
     {
       id: 'EVACUATION_WARNING',
-      label: 'Emergency Evacuation Warning',
-      tone: 'critical',
-      en: 'EMERGENCY EVACUATION ORDER: Immediate structural or hillside risk detected in your area. Evacuate calmly to designated community shelter immediately.',
-      kn: 'ತುರ್ತು ಸ್ಥಳಾಂತರ ಆದೇಶ: ನಿಮ್ಮ ಪ್ರದೇಶದಲ್ಲಿ ತಕ್ಷಣದ ಅಪಾಯ ಪತ್ತೆಯಾಗಿದೆ. ದಯವಿಟ್ಟು ತಕ್ಷಣವೇ ಗೊತ್ತುಪಡಿಸಿದ ಸಮುದಾಯ ಆಶ್ರಯ ತಾಣಕ್ಕೆ ತೆರಳಿ.',
+      label: 'Evacuation',
+      en: 'Please move calmly to Gov School Relief Shelter (180m). Rescue teams are on site.',
+      kn: 'ದಯವಿಟ್ಟು ಸರ್ಕಾರಿ ಶಾಲೆಯ ಪರಿಹಾರ ಕೇಂದ್ರಕ್ಕೆ (180ಮೀ) ಶಾಂತವಾಗಿ ತೆರಳಿ. ರಕ್ಷಣಾ ತಂಡಗಳು ಸ್ಥಳದಲ್ಲಿವೆ.',
+      hi: 'कृपया शांति से सरकारी स्कूल राहत आश्रय (180 मी) की ओर जाएँ। बचाव दल मौके पर हैं।',
+      tcy: 'ದಯಮಲ್ತ್‌ದ್ ಸರ್ಕಾರಿ ಶಾಲೆದ ಪರಿಹಾರ ಕೇಂದ್ರೊಗು (180ಮೀ) ಶಾಂತವಾದ್ ಪೋಲೆ. ರಕ್ಷಣಾ ತಂಡೊಲು ಅಲ್ಪ ಉಲ್ಲ.',
+    },
+    {
+      id: 'LANDSLIDE_EVACUATION',
+      label: 'Landslide',
+      en: 'LARGE-SCALE LANDSLIDE ALERT: Evacuate hillside houses immediately to Gov School Shelter.',
+      kn: 'ಬೃಹತ್ ಭೂಕುಸಿತ ಎಚ್ಚರಿಕೆ: ಗುಡ್ಡ ಪ್ರದೇಶದ ಮನೆಗಳಿಂದ ತಕ್ಷಣ ಸರ್ಕಾರಿ ಶಾಲೆ ಆಶ್ರಯಕ್ಕೆ ತೆರಳಿ.',
+      hi: 'बड़े पैमाने पर भूस्खलन चेतावनी: पहाड़ी घरों को तुरंत खाली कर सरकारी स्कूल आश्रय जाएँ।',
+      tcy: 'ಮಲ್ಲ ಗುಡ್ಡೆ ಜರಿಪು ಎಚ್ಚರಿಕೆ: ಗುಡ್ಡೆದ ಇಲ್ಲುಲೆಡ್ದ್ ಒಟ್ಟಾರೆ ಸರ್ಕಾರಿ ಶಾಲೆ ಆಶ್ರಯೊಗು ಪೋಲೆ.',
     },
     {
       id: 'DRILL_REMINDER',
-      label: 'Monsoon / Safety Phone Reminder',
-      tone: 'warn',
-      en: 'MONSOON SAFETY REMINDER: Fire Safety Dept check. Inspect LPG regulators, clear hillside drainage gutters, and verify your Sentinel is blinking green.',
-      kn: 'ಮಾನ್ಸೂನ್ ಸುರಕ್ಷತಾ ಜ್ಞಾಪನೆ: ಅಗ್ನಿಶಾಮಕ ಇಲಾಖೆ ಎಚ್ಚರಿಕೆ. ಎಲ್‌ಪಿಜಿ ಸಿಲಿಂಡರ್ ಪರೀಕ್ಷಿಸಿ, ಚರಂಡಿ ಸ್ವಚ್ಛಗೊಳಿಸಿ ಮತ್ತು ಕವಚ್‌ಪಿಂಗ್ ಸಾಧನ ಹಸಿರು ಬಣ್ಣದಲ್ಲಿರುವುದನ್ನು ಖಚಿತಪಡಿಸಿಕೊಳ್ಳಿ.',
-    },
-    {
-      id: 'RESCUE_DISPATCHED',
-      label: 'Rescue Dispatched ("We Found You")',
-      tone: 'safe',
-      en: 'WE FOUND YOU — RESCUE EN ROUTE: Fire station unit dispatched to your location. Keep away from exterior walls; sonar ping active.',
-      kn: 'ನಾವು ನಿಮ್ಮನ್ನು ಪತ್ತೆಹಚ್ಚಿದ್ದೇವೆ: ರಕ್ಷಣಾ ತಂಡ ನಿಮ್ಮ ಬಳಿಗೆ ಬರುತ್ತಿದೆ. ಹೊರಗಿನ ಗೋಡೆಗಳಿಂದ ದೂರವಿರಿ; ಸೋನಾರ್ ಸಿಗ್ನಲ್ ಸಕ್ರಿಯವಾಗಿದೆ.',
+      label: 'Safety Check',
+      en: 'Safety Check: Verify LPG valve and confirm your KavachPing Sentinel LED is active.',
+      kn: 'ಸುರಕ್ಷತಾ ತಪಾಸಣೆ: LPG ವಾಲ್ವ್ ಪರಿಶೀಲಿಸಿ ಮತ್ತು ಕವಚ್‌ಪಿಂಗ್ ಸಾಧನ ಸಕ್ರಿಯವಾಗಿರುವುದನ್ನು ಖಚಿತಪಡಿಸಿ.',
+      hi: 'सुरक्षा जाँच: LPG वाल्व जांचें और सुनिश्चित करें कि आपका कवचपिंग उपकरण सक्रिय है।',
+      tcy: 'ಸುರಕ್ಷತೆ ತಪಾಸಣೆ: LPG ವಾಲ್ವ್ ತೂಲೆ ಬೊಕ್ಕ ಕವಚ್‌ಪಿಂಗ್ ಸಾಧನ ಚಾಲೂಡು ಉಂಡಾ ಪನ್ಪಿನೆನ್ ಖಚಿತ ಮಲ್ಪುಲೆ.',
     },
   ]
 
-  const handleSelectAlertType = (type) => {
-    onAlertType(type.id)
+  const selectTemplate = (tpl) => {
+    onAlertType(tpl.id)
     onMessages({
-      en: type.en,
-      kn: type.kn,
+      en: tpl.en,
+      kn: tpl.kn,
+      hi: tpl.hi,
+      tcy: tpl.tcy,
     })
   }
 
-  const targetedCount = targetScope === 'ALL' ? nodes.length : 1
-
   return (
-    <div className="panel overflow-hidden">
-      <div className="panel-head">
-        <div className="flex items-center gap-2">
-          <span className="flex h-5 w-5 items-center justify-center rounded border border-slate-200 bg-canvas-sunken font-mono text-[9px] font-bold text-ink-500">
-            B
-          </span>
-          <div>
-            <p className="eyebrow">COMMUNITY &amp; PHONE REMINDERS</p>
-            <h2 className="mt-0.5 font-display text-sm font-bold tracking-tight text-ink-900">
-              Targeted Phone Reminders &amp; Broadcast
-            </h2>
-          </div>
+    <article className="bg-light-surface-container-lowest rounded-2xl border border-light-outline-variant p-5 shadow-panel flex flex-col gap-3.5">
+      <header className="flex items-start justify-between gap-2">
+        <div>
+          <h2 className="font-headline text-base font-bold text-light-on-surface">{t('broadcast.title')}</h2>
+          <p className="text-xs text-light-on-surface-variant mt-0.5">{t('broadcast.radius')}</p>
         </div>
-        <Megaphone className="h-4 w-4 text-warn" />
-      </div>
+        <button
+          type="button"
+          onClick={onPreview}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant text-[11px] font-semibold text-light-on-surface hover:border-light-primary"
+        >
+          <Smartphone className="w-3.5 h-3.5" />
+          <span>{t('broadcast.preview')}</span>
+        </button>
+      </header>
 
-      <div className="px-3.5 py-3">
-        {/* Target Scope Selection */}
-        <p className="stat-label">Broadcast Target Scope</p>
-        <div className="mt-1.5 flex flex-wrap gap-1.5">
-          <button
-            type="button"
-            onClick={() => setTargetScope('ALL')}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium transition-colors ${
-              targetScope === 'ALL'
-                ? 'border-ink-900 bg-ink-900 text-white'
-                : 'border-slate-200 bg-white text-ink-600 hover:border-slate-300'
-            }`}
-          >
-            <Users className="h-3 w-3" />
-            All Covered Houses in Station Zone ({nodes.length})
-          </button>
-          {selectedNode && (
+      {/* Radius Pills */}
+      <div className="flex flex-wrap items-center gap-1.5" role="group">
+        {[
+          { id: '100', label: '100m', scope: 'SINGLE' },
+          { id: '250', label: '250m', scope: 'ALL' },
+          { id: 'all', label: 'All Ward', scope: 'ALL' },
+        ].map((opt) => {
+          const active = radius === opt.id
+          return (
             <button
+              key={opt.id}
               type="button"
-              onClick={() => setTargetScope('SINGLE')}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium transition-colors ${
-                targetScope === 'SINGLE'
-                  ? 'border-ink-900 bg-ink-900 text-white'
-                  : 'border-slate-200 bg-white text-ink-600 hover:border-slate-300'
+              onClick={() => {
+                onRadius(opt.id)
+                setTargetScope(opt.scope)
+              }}
+              className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
+                active
+                  ? 'bg-light-primary text-light-on-primary'
+                  : 'bg-light-surface-container-low text-light-on-surface border border-light-outline-variant hover:border-light-primary'
               }`}
             >
-              <Smartphone className="h-3 w-3" />
-              Selected: {selectedNode.id}
+              {opt.label}
             </button>
-          )}
-        </div>
+          )
+        })}
+      </div>
 
-        {/* Alert Type Selection */}
-        <p className="stat-label mt-3">Emergency Alert / Reminder Type</p>
-        <div className="mt-1.5 grid gap-1.5">
-          {customAlertTypes.map((type) => {
-            const selected = type.id === alertType
-            const dotColor =
-              type.tone === 'critical' ? 'bg-critical' : type.tone === 'warn' ? 'bg-warn' : 'bg-safe'
-            return (
-              <button
-                key={type.id}
-                type="button"
-                onClick={() => handleSelectAlertType(type)}
-                className={`flex items-center gap-2 rounded-lg border p-2 text-left text-[11px] transition-all ${
-                  selected
-                    ? 'border-slate-300 bg-canvas-sunken font-semibold text-ink-900 shadow-xs'
-                    : 'border-slate-200 bg-white text-ink-600 hover:border-slate-300'
-                }`}
-              >
-                <span className={`h-2 w-2 rounded-full ${dotColor}`} />
-                <span className="flex-1 leading-snug">{type.label}</span>
-                <span className="font-mono text-[8.5px] uppercase text-ink-400">
-                  {selected ? 'ACTIVE' : 'READY'}
-                </span>
-              </button>
-            )
-          })}
-        </div>
+      {/* Alert Type Templates */}
+      <div className="flex flex-wrap gap-1.5">
+        {templates.map((tpl) => {
+          const active = alertType === tpl.id
+          return (
+            <button
+              key={tpl.id}
+              type="button"
+              onClick={() => selectTemplate(tpl)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                active
+                  ? 'bg-caution-tint border-caution-amber text-on-caution-tint'
+                  : 'bg-light-surface-container-low border-light-outline-variant text-light-on-surface-variant'
+              }`}
+            >
+              {tpl.label}
+            </button>
+          )
+        })}
+      </div>
 
-        {/* Bilingual Message Composer */}
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <p className="stat-label">Message Templates (Dispatched to Residents)</p>
-          <span className="font-mono text-[9px] uppercase tracking-wide text-ink-400">EN + ಕನ್ನಡ / हिन्दी / ತುಳು</span>
-        </div>
+      {/* Multilingual Message Preview */}
+      <div className="rounded-xl bg-caution-tint border border-caution-amber p-3.5 flex flex-col gap-1.5">
+        <span className="text-[11px] font-bold text-on-caution-tint uppercase tracking-wide">
+          {t('broadcast.composer')}
+        </span>
+        <textarea
+          value={messages.en}
+          onChange={(e) => onMessages({ ...messages, en: e.target.value })}
+          rows={2}
+          className="w-full rounded-lg border border-caution-amber/40 bg-white/80 px-2.5 py-1.5 text-xs text-light-on-surface focus:outline-none"
+        />
+        <p className="text-xs text-on-caution-tint font-kn leading-relaxed">{messages.kn}</p>
+        <p className="text-xs text-on-caution-tint font-kn leading-relaxed">{messages.hi}</p>
+        <p className="text-xs text-on-caution-tint font-kn leading-relaxed">{messages.tcy}</p>
+      </div>
 
-        <label className="mt-1.5 block">
-          <span className="font-mono text-[8.5px] uppercase tracking-[0.1em] text-ink-400">English Warning / Reminder</span>
-          <textarea
-            value={messages.en}
-            onChange={(event) => onMessages({ ...messages, en: event.target.value })}
-            rows={2}
-            className="field mt-1 resize-none text-[11px] leading-relaxed"
-          />
-        </label>
-        <label className="mt-1.5 block">
-          <span className="font-mono text-[8.5px] uppercase tracking-[0.1em] text-ink-400">Kannada Regional Translation</span>
-          <textarea
-            value={messages.kn}
-            onChange={(event) => onMessages({ ...messages, kn: event.target.value })}
-            rows={2}
-            className="field font-kn mt-1 resize-none text-[11.5px] leading-relaxed"
-          />
-        </label>
-
-        {/* Summary Pill */}
-        <div className="mt-2.5 flex items-center justify-between rounded-lg border border-slate-200 bg-canvas-sunken px-2.5 py-1.5 font-mono text-[9px] uppercase text-ink-500">
-          <span className="flex items-center gap-1.5">
-            <Radio className="h-3 w-3 text-safe" />
-            Target: {targetScope === 'ALL' ? `All ${nodes.length} Covered Houses` : selectedNode?.id}
-          </span>
-          <span>Delivery: SMS + Push + Mesh</span>
-        </div>
-
-        {/* Action Button */}
+      <footer>
         <button
           type="button"
           onClick={() => onBroadcast(targetScope === 'ALL' ? 'ALL_COVERED_HOUSES' : [selectedNode?.id])}
-          className="btn btn-critical mt-2.5 w-full flex-col gap-0.5 py-2.5 shadow-sm"
+          className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 min-h-[48px] rounded-xl bg-light-primary text-light-on-primary text-sm font-semibold shadow-sm hover:opacity-95 active:scale-[0.99] transition-all"
         >
-          <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide">
-            <Send className="h-3.5 w-3.5" />
-            Transmit Emergency Reminder &amp; Alert
-          </span>
-          <span className="text-[9px] font-medium normal-case text-white/85">
-            Dispatches to residents &amp; logs in persistent SQLite database
-          </span>
+          <Megaphone className="w-4 h-4" />
+          <span>{t('broadcast.send')}</span>
         </button>
-
-        {/* Status / Acknowledgment Indicator */}
-        <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
-          <button type="button" onClick={onPreview} className="btn btn-ghost py-1 text-[10px]">
-            <Smartphone className="h-3 w-3" /> Preview Resident View
-          </button>
-          {lastBroadcast ? (
-            <span className="flex items-center gap-1 font-mono text-[9px] uppercase font-bold text-safe-deep">
-              <CheckCircle2 className="h-3.5 w-3.5" /> ACK {lastBroadcast.acked || 0}/{lastBroadcast.targetCount || targetedCount} SAFE
-            </span>
-          ) : (
-            <span className="font-mono text-[9px] uppercase text-ink-400">Ready for dispatch</span>
-          )}
-        </div>
-      </div>
-    </div>
+      </footer>
+    </article>
   )
 }

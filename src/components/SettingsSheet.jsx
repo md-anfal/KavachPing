@@ -1,61 +1,31 @@
 import { useEffect } from 'react'
-import {
-  Check,
-  Contrast,
-  Cpu,
-  Grid3X3,
-  Languages,
-  LayoutTemplate,
-  RotateCcw,
-  Settings2,
-  Sparkles,
-  Type,
-  Volume2,
-  WifiOff,
-  X,
-} from 'lucide-react'
+import { X } from 'lucide-react'
 import { LANGUAGES } from '../lib/i18n'
-import { SECTOR } from '../lib/data'
 import { useSettings, useT } from '../lib/settings'
 import { ensureAudio, playAcknowledge, setMuted } from '../lib/audio'
-import { Toggle } from './ui'
 
-function Section({ icon: Icon, title, hint, children }) {
+function SwitchToggle({ checked, onToggle }) {
   return (
-    <section className="rounded-xl border border-slate-200 bg-white px-3.5 py-3">
-      <div className="flex items-start gap-2.5">
-        <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-canvas-sunken">
-          <Icon className="h-3.5 w-3.5 text-ink-500" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="font-display text-[12.5px] font-bold tracking-tight text-ink-900">{title}</p>
-          <p className="mt-0.5 text-[10.5px] leading-snug text-ink-400">{hint}</p>
-          <div className="mt-2">{children}</div>
-        </div>
-      </div>
-    </section>
-  )
-}
-
-function ToggleRow({ icon: Icon, title, hint, checked, onChange, labelOn, labelOff }) {
-  return (
-    <div className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-3">
-      <div className="flex min-w-0 items-start gap-2.5">
-        <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-canvas-sunken">
-          <Icon className="h-3.5 w-3.5 text-ink-500" />
-        </span>
-        <div className="min-w-0">
-          <p className="font-display text-[12.5px] font-bold tracking-tight text-ink-900">{title}</p>
-          <p className="mt-0.5 text-[10.5px] leading-snug text-ink-400">{hint}</p>
-        </div>
-      </div>
-      <Toggle checked={checked} onChange={onChange} labelOn={labelOn} labelOff={labelOff} />
-    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={onToggle}
+      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-150 ${
+        checked ? 'bg-light-primary' : 'bg-light-surface-container-high'
+      }`}
+    >
+      <span
+        className={`inline-block h-5 w-5 rounded-full shadow-sm transition-transform duration-150 ${
+          checked ? 'translate-x-6 bg-light-on-primary' : 'translate-x-1 bg-light-surface-container-lowest'
+        }`}
+      />
+    </button>
   )
 }
 
 export default function SettingsSheet({ open, onClose }) {
-  const { settings, update, reset } = useSettings()
+  const { settings, update } = useSettings()
   const t = useT()
 
   useEffect(() => {
@@ -84,244 +54,157 @@ export default function SettingsSheet({ open, onClose }) {
     }
   }
 
-  const testAudio = () => {
-    ensureAudio()
-    if (!settings.sound) update({ sound: true })
-    setMuted(false)
-    playAcknowledge()
-  }
-
   return (
-    <div className="fixed inset-0 z-[80] flex justify-end">
-      <button
-        type="button"
-        className="absolute inset-0 cursor-default bg-ink-900/40 backdrop-blur-[2px]"
-        onClick={onClose}
-        aria-label={t('settings.close')}
-        tabIndex={-1}
-      />
-      <aside
+    <div className="fixed inset-0 z-[80] bg-ink-900/40 backdrop-blur-[2px] flex items-center justify-center p-4 sm:p-6">
+      <div className="absolute inset-0" onClick={onClose} aria-hidden="true" />
+      <div
         role="dialog"
         aria-modal="true"
-        aria-label={t('settings.title')}
-        className="sheet-in relative flex h-full w-full max-w-[430px] flex-col border-l border-slate-200 bg-canvas shadow-lift"
+        aria-labelledby="settings-modal-title"
+        className="relative w-full max-w-[640px] max-h-[92vh] overflow-y-auto bg-light-surface-container-lowest rounded-[20px] border border-light-outline-variant shadow-lift p-6 sm:p-8 flex flex-col gap-6 animate-rise"
       >
-        <div className="h-[3px] shrink-0 bg-gradient-to-r from-critical via-warn to-telemetry" aria-hidden="true" />
-        <header className="flex items-start justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3.5">
-          <div className="flex items-start gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-canvas-sunken">
-              <Settings2 className="h-4 w-4 text-ink-600" />
-            </span>
-            <div>
-              <p className="eyebrow">{t('settings.eyebrow')}</p>
-              <h2 className="mt-0.5 font-display text-[15px] font-extrabold tracking-tight text-ink-900">
-                {t('settings.title')}
-              </h2>
-            </div>
+        {/* Modal Header */}
+        <header className="flex items-start justify-between gap-4 pb-4 border-b border-light-outline-variant">
+          <div>
+            <h1 id="settings-modal-title" className="font-headline text-[22px] font-bold text-light-on-surface">
+              {t('settings.title')}
+            </h1>
+            <p className="text-sm text-light-on-surface-variant mt-0.5">{t('settings.subtitle')}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-200 p-1.5 text-ink-400 transition-colors hover:bg-slate-50 hover:text-ink-700"
             aria-label={t('settings.close')}
+            className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:bg-light-surface-container transition-colors"
           >
-            <X className="h-4 w-4" />
+            <X className="w-5 h-5" />
           </button>
         </header>
 
-        <div className="scroll-thin flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3.5">
-          <p className="px-0.5 text-[10.5px] leading-relaxed text-ink-400">{t('settings.subtitle')}</p>
-
-          <Section icon={Languages} title={t('settings.language')} hint={t('settings.languageHint')}>
-            <div className="grid grid-cols-2 gap-1.5">
-              {LANGUAGES.map((language) => {
-                const active = settings.language === language.id
-                return (
-                  <button
-                    key={language.id}
-                    type="button"
-                    onClick={() => update({ language: language.id })}
-                    aria-pressed={active}
-                    className={`group relative rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                      active
-                        ? 'border-ink-900 bg-ink-900 text-white'
-                        : 'border-slate-200 bg-white text-ink-600 hover:border-slate-300 hover:bg-canvas-sunken'
-                    }`}
+        {/* Section 1: Language Selection Cards */}
+        <section className="flex flex-col gap-2.5">
+          <h2 className="font-headline text-base font-bold text-light-on-surface">{t('settings.language')}</h2>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {LANGUAGES.map((lang) => {
+              const active = settings.language === lang.id
+              return (
+                <button
+                  key={lang.id}
+                  type="button"
+                  onClick={() => update({ language: lang.id })}
+                  className={`p-3.5 rounded-xl text-left flex flex-col gap-0.5 transition-colors ${
+                    active
+                      ? 'border-2 border-light-primary bg-light-primary-container'
+                      : 'border border-light-outline-variant bg-light-surface-container-lowest hover:border-light-primary'
+                  }`}
+                >
+                  <span
+                    className={`font-headline text-base font-semibold ${
+                      active ? 'text-light-on-primary-container' : 'text-light-on-surface'
+                    } ${lang.id === 'en' ? '' : 'font-kn'}`}
                   >
-                    <span className="flex items-center justify-between gap-1">
-                      <span className={`text-[13px] font-bold ${language.id === 'en' ? '' : 'font-kn'}`}>
-                        {language.native}
-                      </span>
-                      {active && <Check className="h-3 w-3 text-safe" />}
-                    </span>
-                    <span
-                      className={`mt-0.5 block truncate font-mono text-[8px] uppercase tracking-[0.08em] ${
-                        active ? 'text-white/55' : 'text-ink-300'
-                      } ${language.id === 'en' ? '' : 'font-kn'}`}
-                    >
-                      {language.sample}
-                    </span>
-                  </button>
-                )
-              })}
+                    {lang.native}
+                  </span>
+                  <span className={`text-xs font-semibold ${active ? 'text-light-on-primary-container' : 'text-light-on-surface-variant'}`}>
+                    {lang.id === 'en' ? t('settings.languageDefault') : lang.label}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </section>
+
+        {/* Section 2: Accessibility & Comfort */}
+        <section className="flex flex-col gap-2.5">
+          <h2 className="font-headline text-base font-bold text-light-on-surface">{t('settings.a11yTitle')}</h2>
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-sm font-semibold text-light-on-surface">{t('a11y.largeText')}</span>
+                <span className="text-xs text-light-on-surface-variant">{t('a11y.largeTextHint')}</span>
+              </div>
+              <SwitchToggle checked={settings.largeText} onToggle={() => update({ largeText: !settings.largeText })} />
             </div>
-          </Section>
 
-          <p className="px-1 pt-1 font-mono text-[9px] uppercase tracking-[0.14em] text-ink-400">{t('a11y.section')}</p>
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-sm font-semibold text-light-on-surface">{t('a11y.highContrast')}</span>
+                <span className="text-xs text-light-on-surface-variant">{t('a11y.highContrastHint')}</span>
+              </div>
+              <SwitchToggle checked={settings.highContrast} onToggle={() => update({ highContrast: !settings.highContrast })} />
+            </div>
 
-          <ToggleRow
-            icon={Type}
-            title={t('a11y.largeText')}
-            hint={t('a11y.largeTextHint')}
-            checked={settings.largeText}
-            onChange={(next) => update({ largeText: next })}
-            labelOn={t('settings.on')}
-            labelOff={t('settings.off')}
-          />
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-sm font-semibold text-light-on-surface">{t('settings.sound')}</span>
+                <span className="text-xs text-light-on-surface-variant">{t('settings.soundHint')}</span>
+              </div>
+              <SwitchToggle checked={settings.sound} onToggle={toggleSound} />
+            </div>
+          </div>
+        </section>
 
-          <ToggleRow
-            icon={Contrast}
-            title={t('a11y.highContrast')}
-            hint={t('a11y.highContrastHint')}
-            checked={settings.highContrast}
-            onChange={(next) => update({ highContrast: next })}
-            labelOn={t('settings.on')}
-            labelOff={t('settings.off')}
-          />
+        {/* Section 3: Hardware Connection Mode */}
+        <section className="flex flex-col gap-2.5">
+          <h2 className="font-headline text-base font-bold text-light-on-surface">{t('settings.hardwareTitle')}</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => update({ connectionMode: 'sim' })}
+              className={`p-3.5 rounded-xl text-left flex flex-col gap-1 transition-colors ${
+                settings.connectionMode === 'sim'
+                  ? 'border-2 border-light-primary bg-light-primary-container'
+                  : 'border border-light-outline-variant bg-light-surface-container-lowest hover:border-light-primary'
+              }`}
+            >
+              <span
+                className={`font-headline text-sm font-bold ${
+                  settings.connectionMode === 'sim' ? 'text-light-on-primary-container' : 'text-light-on-surface'
+                }`}
+              >
+                {t('mode.sim')}
+              </span>
+              <span
+                className={`text-xs ${
+                  settings.connectionMode === 'sim' ? 'text-light-on-primary-container' : 'text-light-on-surface-variant'
+                }`}
+              >
+                {t('mode.simHint')}
+              </span>
+            </button>
 
-          <ToggleRow
-            icon={Volume2}
-            title={t('settings.sound')}
-            hint={t('settings.soundHint')}
-            checked={settings.sound}
-            onChange={toggleSound}
-            labelOn={t('settings.on')}
-            labelOff={t('settings.off')}
-          />
+            <button
+              type="button"
+              onClick={() => update({ connectionMode: 'live' })}
+              className={`p-3.5 rounded-xl text-left flex flex-col gap-1 transition-colors ${
+                settings.connectionMode === 'live'
+                  ? 'border-2 border-light-primary bg-light-primary-container'
+                  : 'border border-light-outline-variant bg-light-surface-container-lowest hover:border-light-primary'
+              }`}
+            >
+              <span
+                className={`font-headline text-sm font-bold ${
+                  settings.connectionMode === 'live' ? 'text-light-on-primary-container' : 'text-light-on-surface'
+                }`}
+              >
+                {t('mode.live')}
+              </span>
+              <span className="font-mono text-xs text-light-on-surface-variant tabular-nums">192.168.4.1 · /api/esp32</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Modal Footer */}
+        <footer className="pt-3 flex items-center justify-end border-t border-light-outline-variant">
           <button
             type="button"
-            onClick={testAudio}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white py-1.5 font-mono text-[9.5px] uppercase tracking-[0.08em] text-ink-500 transition-colors hover:border-slate-300 hover:text-ink-800"
+            onClick={onClose}
+            className="inline-flex items-center justify-center px-6 py-2.5 min-h-[44px] rounded-xl bg-light-primary text-light-on-primary text-sm font-semibold shadow-sm hover:opacity-95"
           >
-            <Volume2 className="h-3 w-3" /> {t('settings.testAudio')}
+            {t('settings.saveBtn')}
           </button>
-
-          <Section icon={Cpu} title={t('mode.title')} hint={`${t('mode.sim')} · ${t('mode.live')}`}>
-            <div className="space-y-1.5">
-              {[
-                {
-                  id: 'sim',
-                  label: t('mode.sim'),
-                  hint: 'Deterministic sensor feed · no hardware needed',
-                  icon: Sparkles,
-                },
-                {
-                  id: 'live',
-                  label: t('mode.live'),
-                  hint: `${SECTOR.gateway.replace('ws://', '')} · joins KavachPing_Alert AP`,
-                  icon: WifiOff,
-                },
-              ].map((option) => {
-                const active = settings.connectionMode === option.id
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    onClick={() => update({ connectionMode: option.id })}
-                    aria-pressed={active}
-                    className={`flex w-full items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                      active
-                        ? 'border-telemetry bg-telemetry-soft'
-                        : 'border-slate-200 bg-white hover:border-slate-300'
-                    }`}
-                  >
-                    <span
-                      className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                        active ? 'border-telemetry bg-telemetry text-white' : 'border-slate-300 text-transparent'
-                      }`}
-                    >
-                      <Check className="h-2.5 w-2.5" />
-                    </span>
-                    <span className="min-w-0">
-                      <span className="flex items-center gap-1.5 font-display text-[12px] font-bold tracking-tight text-ink-900">
-                        <option.icon className={`h-3.5 w-3.5 ${active ? 'text-telemetry-deep' : 'text-ink-400'}`} />
-                        {option.label}
-                      </span>
-                      <span className="mt-0.5 block font-mono text-[8.5px] leading-snug tracking-[0.02em] text-ink-400">
-                        {option.hint}
-                      </span>
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
-          </Section>
-
-          <ToggleRow
-            icon={Sparkles}
-            title={t('settings.motion')}
-            hint={t('settings.motionHint')}
-            checked={settings.motion}
-            onChange={(next) => update({ motion: next })}
-            labelOn={t('settings.on')}
-            labelOff={t('settings.off')}
-          />
-
-          <Section icon={LayoutTemplate} title={t('settings.density')} hint={t('settings.densityHint')}>
-            <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-canvas-sunken p-0.5">
-              {[
-                { id: 'comfortable', label: t('settings.comfortable') },
-                { id: 'compact', label: t('settings.compact') },
-              ].map((option) => {
-                const active = settings.density === option.id
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    onClick={() => update({ density: option.id })}
-                    aria-pressed={active}
-                    className={`rounded-md px-2 py-1.5 text-[10.5px] font-semibold transition-colors ${
-                      active
-                        ? 'border border-slate-200 bg-white text-ink-900 shadow-sm'
-                        : 'border border-transparent text-ink-400 hover:text-ink-700'
-                    }`}
-                  >
-                    {option.label}
-                  </button>
-                )
-              })}
-            </div>
-          </Section>
-
-          <ToggleRow
-            icon={Grid3X3}
-            title={t('settings.grid')}
-            hint={t('settings.gridHint')}
-            checked={settings.grid}
-            onChange={(next) => update({ grid: next })}
-            labelOn={t('settings.on')}
-            labelOff={t('settings.off')}
-          />
-
-          <button
-            type="button"
-            onClick={() => {
-              reset()
-              setMuted(true)
-            }}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white py-2 text-[10.5px] font-semibold text-ink-500 transition-colors hover:border-critical-ring hover:bg-critical-soft hover:text-critical-deep"
-          >
-            <RotateCcw className="h-3 w-3" /> {t('settings.reset')}
-          </button>
-        </div>
-
-        <footer className="flex items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-2.5 font-mono text-[8.5px] uppercase tracking-[0.08em] text-ink-400">
-          <span className="flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-safe" /> {t('settings.saved')}
-          </span>
-          <span>{t('settings.version')}</span>
         </footer>
-      </aside>
+      </div>
     </div>
   )
 }

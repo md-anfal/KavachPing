@@ -1,17 +1,19 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
-import crypto from 'node:crypto'
+import {
+  blindIndex,
+  decryptPII,
+  encryptPII,
+  hashPassword,
+  maskPhone,
+  normalizePhone,
+  verifyPassword,
+} from './security.js'
+
+export { hashPassword, verifyPassword }
 
 const DB_PATH = join(process.cwd(), 'kavachping.db')
 let dbInstance = null
-
-export function hashPassword(plainText) {
-  return crypto.createHash('sha256').update(plainText.trim()).digest('hex')
-}
-
-export function verifyPassword(plainText, storedHash) {
-  return hashPassword(plainText) === storedHash
-}
 
 export function getDb() {
   if (dbInstance) return dbInstance
@@ -21,7 +23,9 @@ export function getDb() {
   dbInstance.exec('PRAGMA foreign_keys = ON;')
 
   initTables(dbInstance)
+  migrateColumns(dbInstance)
   seedInitialData(dbInstance)
+  encryptExistingPii(dbInstance)
 
   return dbInstance
 }
@@ -43,6 +47,7 @@ function initTables(db) {
       node_id TEXT NOT NULL,
       head_of_household TEXT NOT NULL,
       phone_number TEXT NOT NULL,
+      phone_hash TEXT,
       address_landmark TEXT NOT NULL,
       assigned_fire_dept_id TEXT NOT NULL,
       password_hash TEXT NOT NULL,
@@ -69,10 +74,53 @@ function initTables(db) {
       alert_type TEXT NOT NULL,
       message_en TEXT NOT NULL,
       message_kn TEXT NOT NULL,
+      message_hi TEXT,
+      message_tcy TEXT,
       delivery_channels TEXT NOT NULL,
       sent_by_dept TEXT NOT NULL,
       created_at TEXT NOT NULL,
       acknowledged_by_houses TEXT NOT NULL DEFAULT '[]'
+    );
+
+    CREATE TABLE IF NOT EXISTS locality_recipients (
+      recipient_id TEXT PRIMARY KEY,
+      dept_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      phone_enc TEXT NOT NULL,
+      phone_masked TEXT NOT NULL,
+      phone_hash TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'en',
+      role_tag TEXT NOT NULL DEFAULT 'LOCAL_RESIDENT',
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_dispatch_log (
+      dispatch_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      dept_id TEXT NOT NULL,
+      node_id TEXT,
+      recipient_masked TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      delivery_status TEXT NOT NULL,
+      message_preview TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS esp32_packets (
+      packet_id TEXT PRIMARY KEY,
+      node_id TEXT NOT NULL,
+      dept_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      rssi_dbm INTEGER,
+      tilt_deg REAL,
+      gas_ppm REAL,
+      acoustic_db REAL,
+      victim_conf REAL,
+      battery_pct INTEGER,
+      raw_json TEXT NOT NULL,
+      received_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS audit_logs (
@@ -84,6 +132,44 @@ function initTables(db) {
       timestamp TEXT NOT NULL
     );
   `)
+}
+
+function hasColumn(db, table, column) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all()
+  return cols.some((c) => c.name === column)
+}
+
+function migrateColumns(db) {
+  if (!hasColumn(db, 'houses_citizens', 'phone_hash')) {
+    db.exec('ALTER TABLE houses_citizens ADD COLUMN phone_hash TEXT;')
+  }
+  if (!hasColumn(db, 'phone_reminders_and_alerts', 'message_hi')) {
+    db.exec('ALTER TABLE phone_reminders_and_alerts ADD COLUMN message_hi TEXT;')
+  }
+  if (!hasColumn(db, 'phone_reminders_and_alerts', 'message_tcy')) {
+    db.exec('ALTER TABLE phone_reminders_and_alerts ADD COLUMN message_tcy TEXT;')
+  }
+}
+
+function encryptExistingPii(db) {
+  const rows = db.prepare('SELECT house_id, phone_number, phone_hash, personal_reminder_phone FROM houses_citizens').all()
+  const upd = db.prepare(`
+    UPDATE houses_citizens
+    SET phone_number = ?, phone_hash = ?, personal_reminder_phone = ?
+    WHERE house_id = ?
+  `)
+
+  for (const row of rows) {
+    const plainPhone = decryptPII(row.phone_number)
+    const plainRem = decryptPII(row.personal_reminder_phone || plainPhone)
+    const needsEncPhone = !String(row.phone_number || '').startsWith('enc:')
+    const needsEncRem = Boolean(row.personal_reminder_phone && !String(row.personal_reminder_phone).startsWith('enc:'))
+    const hash = row.phone_hash || blindIndex(plainPhone)
+
+    if (needsEncPhone || needsEncRem || !row.phone_hash) {
+      upd.run(encryptPII(plainPhone), hash, encryptPII(plainRem), row.house_id)
+    }
+  }
 }
 
 function seedInitialData(db) {
@@ -98,12 +184,12 @@ function seedInitialData(db) {
 
     insertDept.run(
       'FD-SEC-04',
-      'Mangaluru / Kairangala Fire & Emergency Station',
+      'Sector 04 — Mangaluru Fire & Rescue',
       'Sector 04 - Hillside & Coastal Ward',
       'FIRE-04',
       hashPassword('KavachFire#04'),
       '+91 824 2220101 / 101',
-      now
+      now,
     )
 
     insertDept.run(
@@ -113,7 +199,7 @@ function seedInitialData(db) {
       'FIRE-07',
       hashPassword('KavachFire#07'),
       '+91 825 5231101 / 101',
-      now
+      now,
     )
 
     insertDept.run(
@@ -123,7 +209,7 @@ function seedInitialData(db) {
       'FIRE-01',
       hashPassword('KavachFire#01'),
       '+91 824 2420101 / 101',
-      now
+      now,
     )
   }
 
@@ -131,202 +217,146 @@ function seedInitialData(db) {
   if (countHouses === 0) {
     const insertHouse = db.prepare(`
       INSERT INTO houses_citizens (
-        house_id, node_id, head_of_household, phone_number, address_landmark,
+        house_id, node_id, head_of_household, phone_number, phone_hash, address_landmark,
         assigned_fire_dept_id, password_hash, vulnerability_notes, structure_type,
         occupants_count, sensor_status, last_rssi_dbm, distance_m, angle_deg,
         gps_coords, telemetry_json, personal_reminder_days, personal_reminder_phone,
         last_updated_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
 
-    const defaultTelemetry = (gas, tilt) =>
+    const defaultTelemetry = (gas, tilt, battery = 92) =>
       JSON.stringify({
         acoustic: { victim: 0.03, noise: 0.97, db: 35 },
         seismic: { tilt, tap: false, conf: 0.05 },
         gas,
-        battery: 92,
+        battery,
         espNowLink: 'ACTIVE',
       })
 
-    // Sector 04 Houses
-    insertHouse.run(
-      'KP-HOUSE-101',
-      'NODE-01',
-      'Babu & Kalyani Poojary',
-      '+91 98451 23414',
-      'House #14, Hillside Slope Lane, 180 m above Kairangala junction',
+    const seededHouses = [
+      [
+        'KP-HOUSE-101', 'NODE-01', 'Lakshmi Hegde (House #14)', '+91 98451 23414',
+        'House #14 — Hillside Lane', 'FD-SEC-04', 'Citizen#101',
+        'Elderly couple · Ground floor slope-facing wall',
+        'Load-bearing masonry · tiled roof · 1998 build', 2, -42, 12.0, -38.0,
+        '12.8721° N, 74.8483° E', defaultTelemetry(118, 2.1, 87),
+      ],
+      [
+        'KP-HOUSE-102', 'NODE-02', 'Sujatha Rao (House #16)', '+91 98452 87622',
+        'House #16 — Hillside Lane', 'FD-SEC-04', 'Citizen#102',
+        '4 residents · adjacent to hillside turn',
+        'RCC frame · 2016 construction', 4, -56, 48.0, 74.0,
+        '12.8694° N, 74.8512° E', defaultTelemetry(96, 1.4, 92),
+      ],
+      [
+        'KP-HOUSE-103', 'NODE-03', 'Abdul & Fatima Rahiman (House #08)', '+91 98453 54333',
+        'House #08 — Temple Road', 'FD-SEC-04', 'Citizen#103',
+        'Family of 5 · LPG cylinder stored under stair',
+        'Laterite masonry · tiled roof', 5, -64, 95.0, 158.0,
+        '12.8667° N, 74.8541° E', defaultTelemetry(142, 1.8, 64),
+      ],
+      [
+        'KP-HOUSE-104', 'NODE-04', 'Raghavendra Bhat (House #22)', '+91 98454 99104',
+        'House #22 — River View Rd', 'FD-SEC-04', 'Citizen#104',
+        '2 adults, 1 child · river view bend',
+        'RCC ground floor · elevated plinth', 3, -71, 140.0, -132.0,
+        '12.8688° N, 74.8476° E', defaultTelemetry(88, 0.8, 100),
+      ],
+      [
+        'KP-HOUSE-105', 'NODE-05', 'Meenakshi Shetty (House #31)', '+91 98455 44510',
+        'House #31 — School Cross', 'FD-SEC-04', 'Citizen#105',
+        '3 residents · mesh relay repeater active',
+        'Brick masonry · RCC slab', 3, -78, 210.0, 192.0,
+        '12.8641° N, 74.8563° E', defaultTelemetry(104, 2.6, 71),
+      ],
+      [
+        'KP-HOUSE-106', 'NODE-06', 'Venkatesh Rao (Relief Shelter)', '+91 98456 77880',
+        'Gov School Relief Shelter — Ward 04', 'FD-SEC-04', 'Citizen#106',
+        'Primary relief shelter · 42 capacity · backup generator',
+        'RCC hall · wide-span roof · wheelchair accessible', 6, -74, 180.0, 28.0,
+        '12.8709° N, 74.8438° E', defaultTelemetry(92, 0.9, 98),
+      ],
+      [
+        'KP-HOUSE-201', 'NODE-07', 'Chandrashekhar Gowda', '+91 98455 11205',
+        'House #22, Netravati River Bank, Panemangaluru', 'FD-SEC-07', 'Citizen#201',
+        'Flood-prone riverbank · ground floor',
+        'Laterite brick · tiled roof', 4, -68, 145.0, 45.0,
+        '12.8790° N, 75.0210° E', defaultTelemetry(110, 1.5, 85),
+      ],
+    ]
+
+    for (const h of seededHouses) {
+      const [houseId, nodeId, name, phone, addr, deptId, pwd, notes, struct, occ, rssi, dist, angle, gps, tel] = h
+      insertHouse.run(
+        houseId, nodeId, name, encryptPII(phone), blindIndex(phone), addr, deptId,
+        hashPassword(pwd), notes, struct, occ, 'SAFE', rssi, dist, angle, gps, tel,
+        15, encryptPII(phone), now, now,
+      )
+    }
+  }
+
+  // Pre-seed user's real phone number (+91 7338656151) in locality_recipients
+  const primaryPhone = normalizePhone('7338656151')
+  const primaryHash = blindIndex(primaryPhone)
+  const existingPrimary = db
+    .prepare('SELECT recipient_id FROM locality_recipients WHERE phone_hash = ? AND dept_id = ?')
+    .get(primaryHash, 'FD-SEC-04')
+
+  if (!existingPrimary) {
+    db.prepare(`
+      INSERT INTO locality_recipients (
+        recipient_id, dept_id, label, phone_enc, phone_masked, phone_hash, language, role_tag, active, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'REC-PRIMARY-01',
       'FD-SEC-04',
-      hashPassword('Citizen#101'),
-      'Elderly couple — low mobility, age-related hearing impairment, single bedroom on slope-facing wall',
-      'Load-bearing masonry · tiled roof · 1998 build',
-      2,
-      'SAFE',
-      -61,
-      128.0,
-      -38.0,
-      '12.8721° N, 74.8483° E',
-      defaultTelemetry(118, 2.1),
-      15,
-      '+91 98451 23414',
-      now,
-      now
-    )
-
-    insertHouse.run(
-      'KP-HOUSE-102',
-      'NODE-02',
-      'Sujatha Teacher (Anganwadi Head)',
-      '+91 98452 87622',
-      'Anganwadi & Primary School Block B, Adjacent to Kairangala Gram Panchayat',
-      'FD-SEC-04',
-      hashPassword('Citizen#102'),
-      'Day-care — 18 children + 3 staff, single stairwell exit, no ramped evacuation route',
-      'RCC frame · 2016 construction · asbestos-free',
-      21,
-      'SAFE',
-      -74,
-      214.0,
-      74.0,
-      '12.8694° N, 74.8512° E',
-      defaultTelemetry(96, 1.4),
-      15,
-      '+91 98452 87622',
-      now,
-      now
-    )
-
-    insertHouse.run(
-      'KP-HOUSE-103',
-      'NODE-03',
-      'Abdul & Fatima Rahiman',
-      '+91 98453 54333',
-      'House #08, Lower Valley Street, Opposite Lower Valley hand-pump, blue gate',
-      'FD-SEC-04',
-      hashPassword('Citizen#103'),
-      'Family of 5 — newborn baby, LPG cylinder stored under the stair, infant in rear room',
-      'Laterite masonry · tiled roof · retrofitted lintel',
-      5,
-      'SAFE',
-      -57,
-      92.0,
-      158.0,
-      '12.8667° N, 74.8541° E',
-      defaultTelemetry(142, 1.8),
-      30,
-      '+91 98453 54333',
-      now,
-      now
-    )
-
-    insertHouse.run(
-      'KP-HOUSE-104',
-      'NODE-04',
-      'Venkatesh Rao (Shelter Warden)',
-      '+91 98454 99104',
-      'Community Hall & Relief Shelter, beside Kairangala playground',
-      'FD-SEC-04',
-      hashPassword('Citizen#104'),
-      'Primary evacuation point · 40-bed capacity · generator-backed lighting · wheelchair accessible',
-      'RCC hall · wide-span roof · elevated plinth',
-      6,
-      'SAFE',
-      -84,
-      264.0,
-      -132.0,
-      '12.8688° N, 74.8476° E',
-      defaultTelemetry(88, 0.8),
-      15,
-      '+91 98454 99104',
-      now,
-      now
-    )
-
-    // Sector 07 Houses (Demonstrating department isolation)
-    insertHouse.run(
-      'KP-HOUSE-201',
-      'NODE-05',
-      'Chandrashekhar Gowda',
-      '+91 98455 11205',
-      'House #22, Netravati River Bank, Panemangaluru Old Bridge',
-      'FD-SEC-07',
-      hashPassword('Citizen#201'),
-      'Flood-prone riverbank, ground floor livestock shed',
-      'Laterite brick · tiled roof',
-      4,
-      'SAFE',
-      -68,
-      145.0,
-      45.0,
-      '12.8790° N, 75.0210° E',
-      defaultTelemetry(110, 1.5),
-      15,
-      '+91 98455 11205',
-      now,
-      now
-    )
-
-    insertHouse.run(
-      'KP-HOUSE-202',
-      'NODE-06',
-      'Anusuya Rai',
-      '+91 98456 33206',
-      'Plot 5, Panemangaluru Bridge Road, Behind Shanti Clinic',
-      'FD-SEC-07',
-      hashPassword('Citizen#202'),
-      'Elderly widow, single resident, heart patient',
-      'RCC ground floor construction',
+      'Primary Locality Contact',
+      encryptPII(primaryPhone),
+      maskPhone(primaryPhone),
+      primaryHash,
+      'en',
+      'LOCAL_RESIDENT',
       1,
-      'SAFE',
-      -78,
-      190.0,
-      -80.0,
-      '12.8812° N, 75.0234° E',
-      defaultTelemetry(102, 1.2),
-      15,
-      '+91 98456 33206',
       now,
-      now
     )
   }
 
   const countAlerts = db.prepare('SELECT COUNT(*) as count FROM phone_reminders_and_alerts').get().count
   if (countAlerts === 0) {
-    const insertAlert = db.prepare(`
+    db.prepare(`
       INSERT INTO phone_reminders_and_alerts (
         alert_id, target_fire_dept_id, target_house_ids, alert_type,
-        message_en, message_kn, delivery_channels, sent_by_dept, created_at, acknowledged_by_houses
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-
-    insertAlert.run(
+        message_en, message_kn, message_hi, message_tcy, delivery_channels, sent_by_dept, created_at, acknowledged_by_houses
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
       'ALR-2026-1001',
       'FD-SEC-04',
       'ALL_COVERED_HOUSES',
       'DRILL_REMINDER',
-      'MONSOON SAFETY DRILL: Fire Safety Dept Sector 04 reminder. Check LPG regulators and verify your KavachPing Sentinel is blinking green.',
-      'ಮಾನ್ಸೂನ್ ಸುರಕ್ಷತಾ ಜಾಗೃತಿ: ಅಗ್ನಿಶಾಮಕ ಇಲಾಖೆ ಸೆಕ್ಟರ್ 04 ಸೂಚನೆ. ನಿಮ್ಮ ಎಲ್‌ಪಿಜಿ ಸಿಲಿಂಡರ್ ಪರೀಕ್ಷಿಸಿ ಮತ್ತು ಕವಚ್‌ಪಿಂಗ್ ಸೆಂಟಿನೆಲ್ ಹಸಿರು ಬಣ್ಣದಲ್ಲಿರುವುದನ್ನು ಖಚಿತಪಡಿಸಿಕೊಳ್ಳಿ.',
-      JSON.stringify(['In-App Push', 'SMS / Phone Alert', 'Web Push']),
+      'Ward 04 Advisory: Heavy rain & slope monitoring active near Hillside Lane. Stay alert and keep your KavachPing Sentinel powered.',
+      'ವಾರ್ಡ್ 04 ಸೂಚನೆ: ಹಿಲ್‌ಸೈಡ್ ಲೇನ್ ಬಳಿ ಭಾರೀ ಮಳೆ ಮತ್ತು ಭೂಕುಸಿತ ನಿಗಾ ಸಕ್ರಿಯವಾಗಿದೆ. ಎಚ್ಚರದಿಂದಿರಿ ಮತ್ತು ಕವಚ್‌ಪಿಂಗ್ ಸಾಧನವನ್ನು ಆನ್‌ನಲ್ಲಿಡಿ.',
+      'वार्ड 04 सलाह: हिलसाइड लेन के पास भारी बारिश और भूस्खलन निगरानी सक्रिय है। सतर्क रहें और अपना कवचपिंग उपकरण चालू रखें।',
+      'ವಾರ್ಡ್ 04 ಸೂಚನೆ: ಹಿಲ್‌ಸೈಡ್ ಲೇನ್‌ದಲ್ಪ ಬಾರೀ ಬರ್ಸ ಬೊಕ್ಕ ಗುಡ್ಡೆ ಜರಿಪು ನಿಗಾ ಸಕ್ರಿಯ ಉಂಡು. ಜಾಗ್ರತೆಡ್ ಇಪ್ಪುಲೆ ಬೊಕ್ಕ ಕವಚ್‌ಪಿಂಗ್ ಸಾಧನೊನು ಚಾಲೂಡ್ ದೀಲೆ.',
+      JSON.stringify(['In-App Push', 'SMS / Phone Alert', 'ESP-NOW Mesh']),
       'FIRE-04',
-      new Date(Date.now() - 3600000 * 4).toISOString(),
-      JSON.stringify([
-        { house_id: 'KP-HOUSE-104', acknowledged_at: new Date(Date.now() - 3600000 * 3).toISOString(), status: 'SAFE_ACKNOWLEDGED' }
-      ])
+      new Date(Date.now() - 3600000 * 2).toISOString(),
+      JSON.stringify([]),
     )
   }
 
   const countLogs = db.prepare('SELECT COUNT(*) as count FROM audit_logs').get().count
   if (countLogs === 0) {
-    const insertLog = db.prepare(`
+    db.prepare(`
       INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
       VALUES (?, ?, ?, ?, ?, ?)
-    `)
-    insertLog.run(
+    `).run(
       'LOG-BOOT-01',
       'SYSTEM_INIT',
       'SYSTEM',
       'system',
-      'KavachPing SQLite Database initialized with WAL durability and pre-seeded Fire Departments & Houses.',
-      now
+      'KavachPing SQLite WAL initialized with AES-256-GCM phone encryption, scrypt auth, ESP32 ingestion & locality SMS dispatch.',
+      now,
     )
   }
 }

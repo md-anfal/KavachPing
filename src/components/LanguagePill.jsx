@@ -1,4 +1,3 @@
-import { Languages } from 'lucide-react'
 import { LANGUAGES } from '../lib/i18n'
 import { useSettings } from '../lib/settings'
 
@@ -7,11 +6,10 @@ export default function LanguagePill({ className = '' }) {
 
   return (
     <div
-      className={`inline-flex items-center gap-0.5 rounded-full border border-slate-200 bg-white p-1 shadow-sm ${className}`}
+      className={`inline-flex flex-wrap items-center p-1 rounded-full bg-light-surface-container-lowest border border-light-outline-variant shadow-sm ${className}`}
       role="group"
-      aria-label="Language"
+      aria-label="Select language"
     >
-      <Languages className="ml-1.5 mr-0.5 h-3.5 w-3.5 text-ink-400" aria-hidden="true" />
       {LANGUAGES.map((language) => {
         const active = settings.language === language.id
         return (
@@ -20,11 +18,13 @@ export default function LanguagePill({ className = '' }) {
             type="button"
             onClick={() => update({ language: language.id })}
             aria-pressed={active}
-            className={`rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition-colors ${
-              active ? 'bg-ink-900 text-white' : 'text-ink-500 hover:bg-canvas-sunken hover:text-ink-800'
-            }`}
+            className={`px-3 py-1.5 rounded-full text-xs font-semibold leading-none transition-colors duration-150 ${
+              active
+                ? 'bg-light-primary text-light-on-primary shadow-sm'
+                : 'text-light-on-surface-variant hover:text-light-on-surface'
+            } ${language.id === 'en' ? '' : 'font-kn'}`}
           >
-            <span className={language.id === 'en' ? '' : 'font-kn'}>{language.native}</span>
+            {language.native}
           </button>
         )
       })}

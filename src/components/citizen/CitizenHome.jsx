@@ -1,154 +1,78 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  AlertTriangle,
-  ArrowRight,
-  BatteryCharging,
+  Activity,
   Bell,
-  BellRing,
-  Building2,
-  Calendar,
   Check,
   CheckCircle2,
-  Clock,
-  Database,
-  Flame,
-  HeartPulse,
-  Home,
-  Info,
-  MapPin,
-  Phone,
-  Radio,
-  RefreshCw,
-  Send,
+  Ear,
+  Hospital,
+  Lock,
+  LogOut,
+  Megaphone,
   ShieldAlert,
   ShieldCheck,
   Siren,
-  Smartphone,
-  Stethoscope,
-  UserRound,
-  Volume2,
-  WifiOff,
+  SlidersHorizontal,
+  Tent,
+  Truck,
   Wind,
 } from 'lucide-react'
-import { useT } from '../../lib/settings'
+import { useSettings, useT } from '../../lib/settings'
 import LanguagePill from '../LanguagePill'
-import StoredRecordsModal from '../StoredRecordsModal'
-import { api } from '../../lib/api'
+import { api, subscribeStream } from '../../lib/api'
 import { ensureAudio, playAcknowledge, playAlarm, playBroadcast } from '../../lib/audio'
-
-const HOLD_MS = 2500
-
-function Tile({ icon: Icon, title, value, note, tone = 'safe' }) {
-  const tones = {
-    safe: 'bg-safe-soft text-safe-deep ring-safe-ring',
-    warn: 'bg-warn-soft text-warn-deep ring-warn-ring',
-    critical: 'bg-critical-soft text-critical-deep ring-critical-ring',
-    cobalt: 'bg-telemetry-soft text-telemetry-deep ring-telemetry-ring',
-  }
-  return (
-    <div className="flex items-start gap-3 rounded-xl border border-slate-200/80 bg-white px-3.5 py-3 shadow-xs">
-      <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ring-1 ${tones[tone]}`}>
-        <Icon className="h-4 w-4" />
-      </span>
-      <div className="min-w-0">
-        <p className="font-mono text-[9px] uppercase tracking-[0.1em] text-ink-400">{title}</p>
-        <p className="mt-0.5 font-display text-[13.5px] font-extrabold leading-tight tracking-tight text-ink-900">{value}</p>
-        <p className="mt-0.5 text-[10.5px] leading-snug text-ink-400">{note}</p>
-      </div>
-    </div>
-  )
-}
 
 export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
   const t = useT()
-  const houseId = profile.house_id || profile.nodeId || 'NODE-01'
+  const { settings } = useSettings()
+  const houseId = profile.house_id || profile.node_id || 'NODE-01'
 
   const [houseState, setHouseState] = useState(profile)
   const [alerts, setAlerts] = useState([])
-  const [holding, setHolding] = useState(false)
-  const [progress, setProgress] = useState(0)
-  const [dbModalOpen, setDbModalOpen] = useState(false)
+  const [sosPending, setSosPending] = useState(false)
   const [reminderDays, setReminderDays] = useState(profile.personal_reminder_days || 15)
-  const [reminderPhone, setReminderPhone] = useState(profile.phone_number || profile.personal_reminder_phone || '+91 98451 23414')
-  const [reminderSaved, setReminderSaved] = useState(false)
-  const [simulatedPush, setSimulatedPush] = useState(null)
-  const [refreshing, setRefreshing] = useState(false)
+  const [reminderPhone, setReminderPhone] = useState('')
+  const [savedNotice, setSavedNotice] = useState(false)
 
-  // Fetch house profile & live status from backend
   const refreshHouseData = useCallback(async () => {
     try {
-      setRefreshing(true)
       const res = await api.getHouse(houseId)
-      if (res && res.house) {
-        setHouseState((prev) => ({ ...prev, ...res.house }))
-      }
+      if (res?.house) setHouseState((prev) => ({ ...prev, ...res.house }))
       const alertRes = await api.getAlerts({
         house_id: houseId,
         dept_id: profile.assigned_fire_dept_id,
       })
-      if (alertRes && alertRes.alerts) {
-        setAlerts(alertRes.alerts)
-      }
-    } catch (err) {
-      console.log('Background sync:', err.message)
-    } finally {
-      setRefreshing(false)
+      if (alertRes?.alerts) setAlerts(alertRes.alerts)
+    } catch {
+      /* background sync resilient */
     }
   }, [houseId, profile.assigned_fire_dept_id])
 
   useEffect(() => {
     refreshHouseData()
-    const interval = setInterval(refreshHouseData, 4000)
-    return () => clearInterval(interval)
-  }, [refreshHouseData])
-
-  // Request browser notification permission once
-  useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {})
+    const unsub = subscribeStream(profile.assigned_fire_dept_id, {
+      landslide_alert: () => {
+        ensureAudio()
+        playAlarm('collapse')
+        refreshHouseData()
+      },
+      house_status: () => refreshHouseData(),
+      alert_broadcast: () => {
+        ensureAudio()
+        playBroadcast()
+        refreshHouseData()
+      },
+      esp32_telemetry: () => refreshHouseData(),
+    })
+    const interval = setInterval(refreshHouseData, 6000)
+    return () => {
+      unsub()
+      clearInterval(interval)
     }
-  }, [])
-
-  // Check for newly arrived unacknowledged critical alerts to display notification
-  useEffect(() => {
-    if (alerts.length > 0) {
-      const latest = alerts[0]
-      const alreadyAcked = Array.isArray(latest.acknowledged_by_houses) &&
-        latest.acknowledged_by_houses.some((a) => a.house_id === houseId || a.house_id === profile.node_id)
-
-      if (!alreadyAcked && Date.now() - new Date(latest.created_at).getTime() < 120000) {
-        // Trigger simulated browser push banner
-        setSimulatedPush({
-          id: latest.alert_id,
-          title: latest.alert_type === 'EVACUATION_WARNING' ? 'EMERGENCY EVACUATION ORDER' : 'FIRE DEPT PHONE REMINDER',
-          body: latest.message_en,
-          time: new Date(latest.created_at).toLocaleTimeString(),
-          type: latest.alert_type,
-        })
-      }
-    }
-  }, [alerts, houseId, profile.node_id])
-
-  // SOS Hold-to-activate logic
-  useEffect(() => {
-    if (!holding) {
-      setProgress(0)
-      return undefined
-    }
-    const started = Date.now()
-    const id = setInterval(() => {
-      const pct = Math.min(100, ((Date.now() - started) / HOLD_MS) * 100)
-      setProgress(pct)
-      if (pct >= 100) {
-        clearInterval(id)
-        setHolding(false)
-        triggerSos()
-      }
-    }, 50)
-    return () => clearInterval(id)
-  }, [holding])
+  }, [refreshHouseData, profile.assigned_fire_dept_id])
 
   const triggerSos = async () => {
+    setSosPending(true)
     ensureAudio()
     playAlarm('collapse')
     try {
@@ -157,621 +81,388 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
         actor_id: houseId,
         actor_role: 'citizen',
       })
-      refreshHouseData()
-    } catch (err) {
-      console.error('Failed to trigger SOS:', err)
+      await refreshHouseData()
+    } finally {
+      setSosPending(false)
     }
+  }
+
+  const cancelSos = async () => {
+    await api.updateHouseStatus(houseId, { status: 'SAFE', actor_id: houseId, actor_role: 'citizen' })
+    refreshHouseData()
   }
 
   const handleAcknowledge = async (alertId) => {
     ensureAudio()
     playAcknowledge()
-    try {
-      await api.acknowledgeAlert(alertId, {
-        house_id: houseId,
-        citizen_name: houseState.head_of_household || profile.name,
-      })
-      setSimulatedPush(null)
-      refreshHouseData()
-    } catch (err) {
-      console.error('Failed to acknowledge alert:', err)
-    }
-  }
-
-  const handleSaveReminderSettings = async (e) => {
-    e.preventDefault()
-    try {
-      await api.updateReminderSettings(houseId, {
-        days: reminderDays,
-        phone: reminderPhone,
-      })
-      setReminderSaved(true)
-      setTimeout(() => setReminderSaved(false), 3000)
-      refreshHouseData()
-    } catch (err) {
-      console.error('Failed to save reminder settings:', err)
-    }
-  }
-
-  const handleTestSimulatedReminder = () => {
-    ensureAudio()
-    playBroadcast()
-    setSimulatedPush({
-      id: `TEST-${Date.now()}`,
-      title: 'TEST PHONE REMINDER DELIVERED (SMS + PUSH)',
-      body: `Reminder sent to ${reminderPhone}: Please inspect LPG regulator & ensure your KavachPing Sentinel Reassurance LED is pulsing green.`,
-      time: new Date().toLocaleTimeString(),
-      type: 'TEST_REMINDER',
+    await api.acknowledgeAlert(alertId, {
+      house_id: houseId,
+      citizen_name: houseState.head_of_household || profile.name,
     })
+    refreshHouseData()
   }
 
-  const isSos = houseState.sensor_status === 'CITIZEN_SOS' || houseState.sensor_status === 'COLLAPSE_ALERT'
-  const isRescue = houseState.sensor_status === 'RESCUE_DISPATCHED'
-  const isGas = houseState.sensor_status === 'GAS_ALERT'
+  const handleSaveReminder = async (e) => {
+    e.preventDefault()
+    await api.updateReminderSettings(houseId, {
+      days: reminderDays,
+      phone: reminderPhone.trim() || undefined,
+    })
+    setReminderPhone('')
+    setSavedNotice(true)
+    setTimeout(() => setSavedNotice(false), 3000)
+    refreshHouseData()
+  }
+
+  const status = houseState.sensor_status || 'SAFE'
+  const isLandslide = status === 'LANDSLIDE_ALERT'
+  const isSos = status === 'CITIZEN_SOS' || status === 'COLLAPSE_ALERT'
+  const isRescue = status === 'RESCUE_DISPATCHED'
+  const isGas = status === 'GAS_ALERT'
+  const isCritical = isLandslide || isSos
+
+  const pickLocalizedMessage = (alert) => {
+    if (!alert) return ''
+    if (settings.language === 'kn') return alert.message_kn || alert.message_en
+    if (settings.language === 'hi') return alert.message_hi || alert.message_en
+    if (settings.language === 'tcy') return alert.message_tcy || alert.message_kn || alert.message_en
+    return alert.message_en
+  }
+
+  const latestAlert = alerts[0]
+  const latestAcked =
+    latestAlert &&
+    Array.isArray(latestAlert.acknowledged_by_houses) &&
+    latestAlert.acknowledged_by_houses.some((a) => a.house_id === houseId || a.house_id === profile.node_id)
+
+  const heroTitle = isLandslide
+    ? t('citizen.heroLandslideTitle')
+    : isSos
+    ? t('citizen.heroSosTitle')
+    : isGas
+    ? t('citizen.heroGasTitle')
+    : isRescue
+    ? t('citizen.heroRescueTitle')
+    : t('citizen.heroTitle')
+
+  const heroSub = isLandslide
+    ? t('citizen.heroLandslideSub')
+    : isSos
+    ? t('citizen.heroSosSub')
+    : isGas
+    ? t('citizen.heroGasSub')
+    : isRescue
+    ? t('citizen.heroRescueSub')
+    : t('citizen.heroSub')
+
+  const tel = houseState.telemetry || {}
+  const gasPpm = Math.round(tel.gas || 110)
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-[#F6FAFF] via-canvas to-[#F4FAF7]">
-      <div className="mx-auto w-full max-w-5xl px-4 pb-16 pt-4 sm:px-6">
-        {/* Navigation Bar */}
-        <header className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-ink-900 shadow-xs">
-              <svg viewBox="0 0 24 24" className="h-5 w-5" aria-hidden="true">
-                <path d="M12 3.2l6.5 2.6v5.4c0 4.2-2.7 7.3-6.5 8.6-3.8-1.3-6.5-4.4-6.5-8.6V5.8L12 3.2z" fill="none" stroke="#FFFFFF" strokeWidth="1.5" />
-                <path d="M9 12h1.9l1-2.2 1.4 4.3 1-2.1H16" fill="none" stroke="#EF4444" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </div>
-            <div>
-              <p className="font-display text-[15px] font-extrabold leading-none tracking-tight text-ink-900">KavachPing</p>
-              <p className="mt-1 font-mono text-[8px] uppercase tracking-[0.12em] text-ink-400">Citizen &amp; House Portal</p>
+    <div className="min-h-screen bg-light-surface text-light-on-surface">
+      <div className="max-w-3xl mx-auto px-4 py-5 flex flex-col gap-4">
+        {/* Elder-Friendly Top Header */}
+        <header className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span
+              role="status"
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-safe-tint text-on-safe-tint text-xs font-semibold border border-safe-emerald"
+            >
+              <span className="w-2 h-2 rounded-full bg-safe-emerald" aria-hidden="true" />
+              <span>{t('citizen.connected')}</span>
+            </span>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <LanguagePill />
+              <button
+                type="button"
+                onClick={onOpenSetup}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface text-xs font-semibold shadow-sm hover:bg-light-surface-container-low"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-light-primary" />
+                <span>{t('nav.settings')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onSwitch}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface text-xs font-semibold shadow-sm"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t('citizen.signOut')}</span>
+              </button>
             </div>
           </div>
 
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setDbModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-telemetry bg-telemetry-soft px-3 py-1.5 font-mono text-[9.5px] font-semibold uppercase tracking-[0.06em] text-telemetry-deep shadow-xs hover:bg-blue-100 transition-colors"
-            >
-              <Database className="h-3 w-3" />
-              My Stored DB Record
-            </button>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-safe-ring bg-safe-soft px-2.5 py-1.5 text-[10px] font-semibold text-safe-deep">
-              <span className="relative flex h-1.5 w-1.5">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-safe opacity-70" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-safe" />
+          <div>
+            <h1 className="font-headline text-[26px] sm:text-[30px] font-bold leading-tight text-light-on-surface">
+              {t('citizen.greeting', { name: houseState.head_of_household || profile.name })}
+            </h1>
+            <p className="text-sm text-light-on-surface-variant mt-0.5">
+              {houseState.address_landmark || profile.address_landmark} ·{' '}
+              <span className="font-mono text-xs font-semibold text-light-on-surface tabular-nums">
+                {houseState.node_id || profile.node_id}
               </span>
-              Sentinel Mesh Active
-            </span>
-            <LanguagePill className="hidden sm:inline-flex" />
-            <button
-              type="button"
-              onClick={onOpenSetup}
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1.5 text-[10.5px] font-semibold text-ink-600 shadow-xs hover:text-ink-900"
-            >
-              <Siren className="h-3.5 w-3.5" />
-              <span className="hidden xs:inline">Settings</span>
-            </button>
-            <button
-              type="button"
-              onClick={onSwitch}
-              title="Sign Out"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-ink-400 shadow-xs hover:text-ink-900"
-            >
-              <UserRound className="h-3.5 w-3.5" />
-            </button>
+            </p>
           </div>
         </header>
 
-        {/* Greeting & Station Connection Banner */}
-        <div className="mt-4 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="font-display text-[26px] font-extrabold leading-tight tracking-[-0.02em] text-ink-900 sm:text-[30px]">
-              Namaskara, {houseState.head_of_household || profile.name}
-            </h1>
-            <p className="mt-1 text-[13px] text-ink-500">
-              House ID: <strong className="font-mono text-ink-800">{houseId}</strong> · Node: <strong className="font-mono text-ink-800">{houseState.node_id || profile.node_id}</strong> · {houseState.address_landmark || profile.address_landmark}
-            </p>
+        {/* Hero Status Card */}
+        <section
+          className={`rounded-2xl border p-5 sm:p-6 flex flex-col gap-4 shadow-panel ${
+            isCritical
+              ? 'bg-critical-tint border-critical-red'
+              : isGas
+              ? 'bg-caution-tint border-caution-amber'
+              : 'bg-safe-tint border-safe-emerald'
+          }`}
+        >
+          <div className="flex items-center gap-4">
+            <div
+              className={`w-14 h-14 shrink-0 rounded-2xl flex items-center justify-center shadow-sm text-white ${
+                isCritical ? 'bg-critical-red animate-pulse' : isGas ? 'bg-caution-amber' : 'bg-safe-emerald'
+              }`}
+            >
+              {isCritical ? <ShieldAlert className="w-7 h-7" /> : <ShieldCheck className="w-7 h-7" />}
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <h2
+                className={`font-headline text-xl sm:text-[22px] font-bold leading-snug ${
+                  isCritical ? 'text-on-critical-tint' : isGas ? 'text-on-caution-tint' : 'text-on-safe-tint'
+                }`}
+              >
+                {heroTitle}
+              </h2>
+              <p
+                className={`text-sm ${
+                  isCritical ? 'text-on-critical-tint' : isGas ? 'text-on-caution-tint' : 'text-on-safe-tint'
+                }`}
+              >
+                {heroSub}
+              </p>
+            </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-2.5 shadow-xs">
-            <span className="font-mono text-[8.5px] uppercase tracking-wider text-ink-400 block">Covering Fire Station</span>
-            <div className="mt-0.5 flex items-center gap-1.5 font-display text-[13px] font-bold text-ink-900">
-              <Building2 className="h-3.5 w-3.5 text-critical" />
-              {houseState.dept_name || profile.dept_name || 'Mangaluru / Kairangala Fire Station'}
-            </div>
-            <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-ink-500">
-              <span>Hotline: <strong className="text-ink-800">{houseState.dept_contact || profile.dept_contact || '101'}</strong></span>
-              <span>· Zone: {houseState.coverage_zone || profile.ward || 'Sector 04'}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Live Notification / Phone Reminder Simulated Banner */}
-        {simulatedPush && (
-          <div className="mt-4 overflow-hidden rounded-2xl border-2 border-telemetry bg-gradient-to-r from-blue-50 via-white to-blue-50/70 p-4 shadow-md animate-bounce-subtle">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-telemetry text-white shadow-sm">
-                  <Smartphone className="h-5 w-5" />
+          {/* 3 Icon-Driven Health Tiles */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="rounded-xl bg-light-surface-container-lowest p-3.5 flex items-center justify-between gap-2 border border-light-outline-variant">
+              <div className="flex items-center gap-3">
+                <span className="w-10 h-10 rounded-lg bg-safe-tint text-on-safe-tint flex items-center justify-center shrink-0">
+                  <Activity className="w-5 h-5" />
                 </span>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="rounded bg-telemetry-soft px-2 py-0.5 font-mono text-[9px] font-bold text-telemetry-deep uppercase">
-                      Phone Reminder Delivered via SMS &amp; Web Push
-                    </span>
-                    <span className="font-mono text-[9px] text-ink-400">{simulatedPush.time}</span>
-                  </div>
-                  <h3 className="mt-1 font-display text-[15px] font-extrabold text-ink-900">{simulatedPush.title}</h3>
-                  <p className="mt-1 text-[13px] font-medium leading-relaxed text-ink-800">{simulatedPush.body}</p>
-                  <p className="mt-1 font-mono text-[9px] text-ink-500">
-                    Dispatched to registered phone: <strong>{houseState.phone_number || reminderPhone}</strong>
-                  </p>
+                <div className="flex flex-col">
+                  <span className="text-sm font-semibold text-light-on-surface">{t('citizen.wall')}</span>
+                  <span className="font-mono text-xs text-light-on-surface-variant">MPU6050</span>
                 </div>
               </div>
-
-              <div className="flex flex-col gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleAcknowledge(simulatedPush.id)}
-                  className="btn btn-emerald px-4 py-2 text-[12px] shadow-sm"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  Acknowledge / I Am Safe
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Rescue Team Active Reassurance Card (When status is RESCUE_DISPATCHED) */}
-        {isRescue && (
-          <div className="mt-4 overflow-hidden rounded-2xl border-2 border-safe bg-gradient-to-r from-emerald-50 via-white to-emerald-50 p-4 shadow-panel">
-            <div className="flex items-start gap-3.5">
-              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-safe text-white shadow-md animate-pulse">
-                <ShieldCheck className="h-6 w-6" />
+              <span
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
+                  isCritical ? 'bg-critical-tint text-on-critical-tint' : 'bg-safe-tint text-on-safe-tint'
+                }`}
+              >
+                {isCritical ? t('citizen.wallAlert') : t('citizen.wallState')}
               </span>
-              <div>
-                <span className="rounded-full bg-safe-soft px-2.5 py-0.5 font-mono text-[9.5px] font-bold uppercase tracking-wider text-safe-deep">
-                  We Found You — Rescue Team En Route
-                </span>
-                <h2 className="mt-1 font-display text-[20px] font-black text-safe-deep">
-                  Fire &amp; Rescue Team Dispatched to Your Location
-                </h2>
-                <p className="mt-1 text-[12.5px] text-ink-700 leading-relaxed">
-                  The Fire Safety Department has locked onto your ESP-NOW node coordinates. Stay calm, keep away from loose exterior masonry, and listen for the sonar locator horn. Your reassurance LED is pulsing green.
-                </p>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-safe-ring bg-white px-3 py-1 font-mono text-[10px] font-bold text-safe-deep">
-                    <Radio className="h-3.5 w-3.5 animate-spin" /> Sonar Proximity Ping: ACTIVE
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => api.updateHouseStatus(houseId, { status: 'SAFE' }).then(refreshHouseData)}
-                    className="btn btn-ghost px-3 py-1 text-[11px]"
-                  >
-                    Confirm Rescued / Reset to Safe
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 1. Home Safety & Sentinel Card */}
-        <section className={`mt-4 overflow-hidden rounded-2xl border shadow-panel transition-all ${
-          isSos ? 'border-critical-ring bg-critical-soft/40' : isGas ? 'border-warn-ring bg-warn-soft/40' : 'border-safe-ring bg-safe-soft/50'
-        }`}>
-          <div className="px-4 py-4 sm:px-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <span className={`flex h-11 w-11 items-center justify-center rounded-xl bg-white shadow-sm ring-1 ${
-                  isSos ? 'text-critical ring-critical-ring' : isGas ? 'text-warn-deep ring-warn-ring' : 'text-safe ring-safe-ring'
-                }`}>
-                  {isSos ? <Siren className="h-6 w-6 animate-pulse" /> : isGas ? <Wind className="h-6 w-6" /> : <ShieldCheck className="h-6 w-6" />}
-                </span>
-                <div>
-                  <p className="font-mono text-[9px] uppercase tracking-[0.14em] text-ink-500">
-                    Edge Sentinel Node Status · ESP32-S3 Microcontroller
-                  </p>
-                  <h2 className={`mt-0.5 font-display text-[21px] font-extrabold leading-tight tracking-tight ${
-                    isSos ? 'text-critical-deep' : isGas ? 'text-warn-deep' : 'text-safe-deep'
-                  }`}>
-                    {isSos ? 'EMERGENCY SOS BROADCAST ACTIVE' : isGas ? 'MQ-2 COMBUSTIBLE GAS DETECTED' : 'Home Structure Protected & Secure'}
-                  </h2>
-                  <p className="mt-1 max-w-xl text-[12px] leading-relaxed text-ink-600">
-                    MPU6050 6-axis IMU seismic tilt guard, INMP441 RAM-only Edge-AI acoustic knock detector, and MQ-2 sensor running offline over ESP-NOW mesh.
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-col items-end gap-1.5">
-                <span className={`inline-flex items-center gap-1 rounded-full border bg-white px-3 py-1 font-mono text-[9.5px] font-bold uppercase tracking-wider ${
-                  isSos ? 'border-critical text-critical' : isGas ? 'border-warn text-warn-deep' : 'border-safe text-safe-deep'
-                }`}>
-                  <Check className="h-3 w-3" /> State: {houseState.sensor_status || 'SAFE'}
-                </span>
-                <span className="font-mono text-[8.5px] text-ink-400">
-                  Last Updated: {new Date(houseState.last_updated_at || Date.now()).toLocaleTimeString()}
-                </span>
-              </div>
             </div>
 
-            {/* Sensor Telemetry Grid */}
-            <div className="mt-4 grid gap-2.5 sm:grid-cols-4">
-              <Tile
-                icon={Home}
-                title="MPU6050 Structural Tilt"
-                value="1.8° · STABLE"
-                note="Threshold 28° for collapse trigger"
-                tone="safe"
-              />
-              <Tile
-                icon={Volume2}
-                title="INMP441 Edge-AI Acoustic"
-                value="ARMED (RAM ONLY)"
-                note="Distress cry & knock TinyML inference"
-                tone="cobalt"
-              />
-              <Tile
-                icon={Wind}
-                title="MQ-2 LPG & Smoke"
-                value="118 PPM (NORMAL)"
-                note="Alert threshold: > 450 PPM"
-                tone="safe"
-              />
-              <Tile
-                icon={BatteryCharging}
-                title="Sentinel Battery & Mesh"
-                value="94% · ESP-NOW"
-                note="Zero-network radio link to station"
-                tone="safe"
-              />
+            <div className="rounded-xl bg-light-surface-container-lowest p-3.5 flex items-center justify-between gap-2 border border-light-outline-variant">
+              <div className="flex items-center gap-3">
+                <span className="w-10 h-10 rounded-lg bg-safe-tint text-on-safe-tint flex items-center justify-center shrink-0">
+                  <Wind className="w-5 h-5" />
+                </span>
+                <div className="flex flex-col">
+                  <span className="text-sm font-semibold text-light-on-surface">{t('citizen.gasTile')}</span>
+                  <span className="font-mono text-xs text-light-on-surface-variant">MQ-2 · {gasPpm} ppm</span>
+                </div>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
+                  isGas ? 'bg-caution-tint text-on-caution-tint' : 'bg-safe-tint text-on-safe-tint'
+                }`}
+              >
+                {isGas ? t('citizen.gasAlert') : t('citizen.gasState')}
+              </span>
+            </div>
+
+            <div className="rounded-xl bg-light-surface-container-lowest p-3.5 flex items-center justify-between gap-2 border border-light-outline-variant">
+              <div className="flex items-center gap-3">
+                <span className="w-10 h-10 rounded-lg bg-safe-tint text-on-safe-tint flex items-center justify-center shrink-0">
+                  <Ear className="w-5 h-5" />
+                </span>
+                <div className="flex flex-col">
+                  <span className="text-sm font-semibold text-light-on-surface">{t('citizen.audio')}</span>
+                  <span className="font-mono text-xs text-light-on-surface-variant">{t('citizen.audioSub')}</span>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-safe-tint text-on-safe-tint text-xs font-semibold">
+                {t('citizen.audioState')}
+              </span>
             </div>
           </div>
         </section>
 
-        {/* 2-Column Section: SOS Trigger & Rescue Tracker */}
-        <div className="mt-4 grid gap-4 lg:grid-cols-2">
-          {/* Rescue Status Tracker */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-panel sm:p-5">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-telemetry-soft text-telemetry-deep">
-                  <HeartPulse className="h-4 w-4" />
-                </span>
-                <h3 className="font-display text-[15px] font-extrabold text-ink-900">Rescue Tracker &amp; Mesh Link</h3>
-              </div>
-              <span className="font-mono text-[9px] uppercase tracking-wider text-ink-400">
-                RSSI: {houseState.last_rssi_dbm || -61} dBm
-              </span>
-            </div>
-
-            <div className="mt-3">
-              {isRescue ? (
-                <div>
-                  <div className="flex items-center gap-2 rounded-xl bg-emerald-50 p-3 border border-emerald-200">
-                    <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0" />
-                    <div>
-                      <p className="font-display text-[13.5px] font-bold text-emerald-900">
-                        Rescue Unit #04 Dispatched
-                      </p>
-                      <p className="text-[11px] text-emerald-700">Estimated station response ETA ~ 4 mins</p>
-                    </div>
-                  </div>
-                  <ol className="mt-3 space-y-2 font-mono text-[11px] text-ink-700">
-                    <li className="flex items-center gap-2 text-emerald-700 font-semibold">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-600 text-white text-[10px]">✓</span>
-                      Signal Received via ESP-NOW Mesh Gateway
-                    </li>
-                    <li className="flex items-center gap-2 text-emerald-700 font-semibold">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-600 text-white text-[10px]">✓</span>
-                      Rescuer Radar Triangulation Locked (~128m)
-                    </li>
-                    <li className="flex items-center gap-2 text-telemetry-deep font-bold animate-pulse">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-telemetry text-white text-[10px]">→</span>
-                      Search Team In-Transit with Acoustic Wand
-                    </li>
-                  </ol>
-                </div>
-              ) : isSos ? (
-                <div>
-                  <div className="flex items-center gap-2 rounded-xl bg-red-50 p-3 border border-red-200">
-                    <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 animate-bounce" />
-                    <div>
-                      <p className="font-display text-[13.5px] font-bold text-red-900">
-                        Citizen SOS Broadcasted
-                      </p>
-                      <p className="text-[11px] text-red-700">Routing packet to Fire Station Command console...</p>
-                    </div>
-                  </div>
-                  <p className="mt-2 text-[11.5px] text-ink-500">
-                    Your distress signal has been persisted in the database and dispatched across local nodes.
-                  </p>
-                </div>
-              ) : (
-                <div>
-                  <p className="font-display text-[13.5px] font-bold text-ink-900">Standby / Continuous Guard</p>
-                  <p className="mt-1 text-[11.5px] text-ink-500">
-                    No active distress signals. Sentinel node is broadcasting hourly heartbeat packets to {houseState.dept_name || 'Fire Station'}.
-                  </p>
-                  <div className="mt-3 flex items-center gap-2 rounded-xl bg-slate-50 p-2.5 font-mono text-[10px] text-ink-500 border border-slate-100">
-                    <Radio className="h-3.5 w-3.5 text-safe" />
-                    <span>Station Gateway: ws://192.168.4.1/ws (ESP-NOW Bridge)</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* One-Tap / Hold SOS Button */}
-          <section className="rounded-2xl border border-critical-ring/80 bg-white p-4 shadow-panel sm:p-5">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
-              <span className="font-mono text-[9px] uppercase tracking-wider text-critical font-bold">
-                <Flame className="inline h-3.5 w-3.5 mr-1" />
-                Emergency Citizen SOS Button
-              </span>
-              <span className="font-mono text-[8.5px] text-ink-400">Zero-Network · No SIM Needed</span>
-            </div>
-
-            <div className="mt-3">
-              <button
-                type="button"
-                onPointerDown={() => !isSos && setHolding(true)}
-                onPointerUp={() => setHolding(false)}
-                onPointerLeave={() => setHolding(false)}
-                disabled={isSos}
-                className={`relative w-full overflow-hidden rounded-xl p-5 text-center transition-all ${
-                  isSos
-                    ? 'bg-critical-soft text-critical-deep ring-2 ring-critical'
-                    : 'bg-critical text-white shadow-lg active:scale-[0.98]'
-                }`}
-              >
-                <div className="flex flex-col items-center gap-1.5">
-                  <span className={`flex h-11 w-11 items-center justify-center rounded-full ${isSos ? 'bg-white' : 'bg-white/20'}`}>
-                    {isSos ? <ShieldCheck className="h-6 w-6 text-critical" /> : <Siren className={`h-6 w-6 ${holding ? 'animate-spin' : ''}`} />}
-                  </span>
-                  <span className="font-display text-[16px] font-extrabold tracking-tight">
-                    {isSos ? 'SOS DISTRESS SIGNAL BROADCASTED' : holding ? `HOLD FOR SOS (${Math.ceil((HOLD_MS - (progress / 100) * HOLD_MS) / 1000)}s)` : 'HOLD 2.5s FOR EMERGENCY SOS'}
-                  </span>
-                  <span className="text-[11px] opacity-90">
-                    {isSos ? 'Station notified. Help is on the way.' : 'Dispatches immediate alert to Fire Department Command'}
-                  </span>
-                </div>
-
-                {!isSos && (
-                  <span className="absolute inset-x-0 bottom-0 h-2 bg-white/25">
-                    <span className="block h-full bg-white transition-[width] duration-75" style={{ width: `${progress}%` }} />
-                  </span>
-                )}
-              </button>
-
-              {isSos && (
-                <div className="mt-3 flex justify-center">
-                  <button
-                    type="button"
-                    onClick={() => api.updateHouseStatus(houseId, { status: 'SAFE' }).then(refreshHouseData)}
-                    className="btn btn-ghost px-3 py-1.5 text-[11px] text-ink-600 hover:text-ink-900"
-                  >
-                    Cancel False Alarm / Reset to Safe
-                  </button>
-                </div>
-              )}
-            </div>
-          </section>
-        </div>
-
-        {/* 2. Personal Home Safety & Gas/Battery Check Reminder Setting */}
-        <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-panel sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2">
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-telemetry-soft text-telemetry-deep">
-                <Bell className="h-4 w-4" />
-              </span>
-              <div>
-                <h3 className="font-display text-[15px] font-extrabold text-ink-900">
-                  Personal Home Safety &amp; Gas/Battery Check Reminder
-                </h3>
-                <p className="font-mono text-[8.5px] uppercase tracking-wider text-ink-400">
-                  Automated Phone Reminder Scheduled via Persistent Database
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleTestSimulatedReminder}
-              className="btn btn-cobalt px-3 py-1.5 text-[11px]"
-            >
-              <Smartphone className="h-3.5 w-3.5" />
-              Test Phone Reminder Simulation
-            </button>
+        {/* Prominent SOS Action & Live Rescue Tracker */}
+        <section className="rounded-2xl bg-light-surface-container-lowest border border-light-outline-variant p-5 sm:p-6 shadow-panel flex flex-col gap-4">
+          <div>
+            <h2 className="font-headline text-lg font-bold text-light-on-surface">{t('citizen.urgentTitle')}</h2>
+            <p className="text-sm text-light-on-surface-variant mt-0.5">{t('citizen.urgentSub')}</p>
           </div>
 
-          <form onSubmit={handleSaveReminderSettings} className="mt-3 grid gap-3 sm:grid-cols-3">
-            <div>
-              <label className="block font-mono text-[9px] uppercase tracking-wider text-ink-500">
-                Reminder Interval
-              </label>
-              <select
-                value={reminderDays}
-                onChange={(e) => setReminderDays(e.target.value)}
-                className="field mt-1"
-              >
-                <option value="7">Every 7 Days (High Risk Season)</option>
-                <option value="15">Every 15 Days (Recommended)</option>
-                <option value="30">Every 30 Days (Monthly Check)</option>
-              </select>
-            </div>
+          <button
+            type="button"
+            disabled={isSos || sosPending}
+            onClick={triggerSos}
+            className="w-full inline-flex items-center justify-center gap-2.5 px-5 py-4 min-h-[56px] rounded-xl bg-light-error text-light-on-error text-sm sm:text-base font-semibold shadow-sm hover:opacity-95 active:scale-[0.99] transition-all disabled:opacity-70"
+          >
+            <Siren className="w-5 h-5 shrink-0" />
+            <span>{isSos ? t('citizen.sosSent') : t('citizen.sos')}</span>
+          </button>
 
-            <div>
-              <label className="block font-mono text-[9px] uppercase tracking-wider text-ink-500">
-                Phone Number for SMS / Phone Reminders
-              </label>
-              <input
-                type="tel"
-                value={reminderPhone}
-                onChange={(e) => setReminderPhone(e.target.value)}
-                placeholder="+91 98451 23414"
-                className="field mt-1"
-                required
-              />
-            </div>
+          {isSos && (
+            <button
+              type="button"
+              onClick={cancelSos}
+              className="self-center text-xs font-semibold text-light-on-surface-variant hover:text-light-on-surface underline"
+            >
+              {t('citizen.sosCancel')}
+            </button>
+          )}
 
-            <div className="flex items-end">
-              <button type="submit" className="btn btn-emerald w-full py-2.5">
-                <Check className="h-3.5 w-3.5" />
-                Save Reminder Preferences
-              </button>
+          <div
+            className={`rounded-xl border p-4 flex items-center gap-3 ${
+              isRescue
+                ? 'bg-safe-tint border-safe-emerald text-on-safe-tint'
+                : isSos
+                ? 'bg-critical-tint border-critical-red text-on-critical-tint'
+                : 'bg-light-surface-container-low border-light-outline-variant text-light-on-surface'
+            }`}
+          >
+            <div
+              className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 text-white ${
+                isRescue ? 'bg-safe-emerald' : isSos ? 'bg-critical-red' : 'bg-light-primary'
+              }`}
+            >
+              <Truck className="w-5 h-5" />
             </div>
-          </form>
+            <div className="flex flex-col">
+              <span className="text-xs font-semibold opacity-80">{t('citizen.rescue')}</span>
+              <span className="font-headline text-base font-bold">
+                {isRescue ? t('citizen.rescueActive') : isSos ? t('citizen.rescueSos') : t('citizen.rescueIdle')}
+              </span>
+            </div>
+          </div>
+        </section>
 
-          {reminderSaved && (
-            <p className="mt-2 text-[11px] font-semibold text-safe-deep">
-              ✓ Preferences saved to persistent SQLite database! You will receive scheduled phone reminders.
-            </p>
+        {/* Community Alert / Locality Landslide Banner */}
+        <section className="rounded-2xl bg-caution-tint border border-caution-amber p-4 sm:p-5 flex flex-col gap-3">
+          <div className="flex items-start gap-3">
+            <Megaphone className="w-5 h-5 text-on-caution-tint shrink-0 mt-0.5" />
+            <div className="flex-1 flex flex-col gap-1">
+              <span className="text-xs font-bold uppercase tracking-wide text-on-caution-tint">
+                {t('citizen.advisory')}
+              </span>
+              {latestAlert ? (
+                <>
+                  <p className="text-sm font-medium text-on-caution-tint leading-relaxed">
+                    {pickLocalizedMessage(latestAlert)}
+                  </p>
+                  {settings.language === 'en' && latestAlert.message_kn && (
+                    <p className="text-sm text-on-caution-tint/90 font-kn">{latestAlert.message_kn}</p>
+                  )}
+                </>
+              ) : (
+                <p className="text-sm text-on-caution-tint">{t('citizen.advisoryNone')}</p>
+              )}
+            </div>
+          </div>
+
+          {latestAlert && (
+            <div className="flex justify-end">
+              {latestAcked ? (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-safe-tint text-on-safe-tint text-xs font-semibold border border-safe-emerald">
+                  <CheckCircle2 className="w-4 h-4" /> {t('citizen.ackedBadge')}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleAcknowledge(latestAlert.alert_id)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-light-secondary text-light-on-secondary text-xs font-semibold shadow-sm hover:opacity-95"
+                >
+                  <Check className="w-4 h-4" /> {t('citizen.ackBtn')}
+                </button>
+              )}
+            </div>
           )}
         </section>
 
-        {/* 3. Phone Reminders & Emergency Alerts Inbox */}
-        <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-panel sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+        {/* Encrypted Phone & Personal Reminder Preferences */}
+        <section className="rounded-2xl bg-light-surface-container-lowest border border-light-outline-variant p-5 shadow-panel flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
-                <BellRing className="h-4 w-4" />
-              </span>
-              <div>
-                <h3 className="font-display text-[15px] font-extrabold text-ink-900">
-                  Station Emergency Alerts &amp; Phone Reminders Inbox
-                </h3>
-                <p className="font-mono text-[8.5px] uppercase tracking-wider text-ink-400">
-                  Dispatched by {houseState.dept_name || 'Covering Fire Station'}
-                </p>
-              </div>
+              <Bell className="w-4 h-4 text-light-primary" />
+              <h3 className="font-headline text-base font-bold text-light-on-surface">{t('citizen.phonePrefs')}</h3>
             </div>
-
-            <button
-              type="button"
-              onClick={refreshHouseData}
-              className="btn btn-ghost px-2.5 py-1 text-[10.5px]"
+            <span className="inline-flex items-center gap-1 text-xs font-mono text-on-safe-tint bg-safe-tint px-2.5 py-0.5 rounded-full">
+              <Lock className="w-3 h-3" /> AES-256-GCM
+            </span>
+          </div>
+          <p className="text-xs text-light-on-surface-variant font-mono">
+            {t('citizen.phoneMaskedNote', { masked: houseState.personal_reminder_phone || houseState.phone_masked || '—' })}
+          </p>
+          <form onSubmit={handleSaveReminder} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <select
+              value={reminderDays}
+              onChange={(e) => setReminderDays(e.target.value)}
+              className="min-h-[42px] px-3 rounded-xl border border-light-outline-variant bg-light-surface-container-lowest text-sm"
             >
-              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
-              Check Live
+              <option value="7">7 Days</option>
+              <option value="15">15 Days</option>
+              <option value="30">30 Days</option>
+            </select>
+            <input
+              type="tel"
+              value={reminderPhone}
+              onChange={(e) => setReminderPhone(e.target.value)}
+              placeholder="+91 7338656151"
+              className="min-h-[42px] px-3 rounded-xl border border-light-outline-variant bg-light-surface-container-lowest text-sm"
+            />
+            <button
+              type="submit"
+              className="min-h-[42px] px-4 rounded-xl bg-light-primary text-light-on-primary text-xs font-semibold hover:opacity-95"
+            >
+              {t('citizen.savePrefs')}
             </button>
-          </div>
-
-          <div className="mt-3 space-y-3">
-            {alerts.length === 0 ? (
-              <p className="py-6 text-center text-[12px] text-ink-400 font-mono">
-                No active evacuation orders or reminders for your household.
-              </p>
-            ) : (
-              alerts.map((alert) => {
-                const acked = Array.isArray(alert.acknowledged_by_houses) &&
-                  alert.acknowledged_by_houses.some((a) => a.house_id === houseId || a.house_id === profile.node_id)
-
-                return (
-                  <div
-                    key={alert.alert_id}
-                    className={`rounded-xl border p-4 transition-all ${
-                      alert.alert_type === 'EVACUATION_WARNING'
-                        ? 'border-critical-ring/80 bg-critical-soft/30'
-                        : 'border-slate-200 bg-slate-50/70'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className={`rounded-md px-2 py-0.5 font-mono text-[9px] font-bold ${
-                          alert.alert_type === 'EVACUATION_WARNING' ? 'bg-critical text-white' : 'bg-slate-900 text-white'
-                        }`}>
-                          {alert.alert_type}
-                        </span>
-                        <span className="font-mono text-[9px] text-ink-400">
-                          {new Date(alert.created_at).toLocaleString()}
-                        </span>
-                      </div>
-
-                      {acked ? (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-safe-ring bg-safe-soft px-2.5 py-0.5 font-mono text-[9px] font-bold text-safe-deep">
-                          <Check className="h-3 w-3" /> Acknowledged Safe
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleAcknowledge(alert.alert_id)}
-                          className="btn btn-emerald px-3 py-1 text-[11px]"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Acknowledge / I Am Safe
-                        </button>
-                      )}
-                    </div>
-
-                    <p className="mt-2 text-[13px] font-semibold text-ink-900 leading-snug">
-                      {alert.message_en}
-                    </p>
-                    {alert.message_kn && (
-                      <p className="mt-1 font-kn text-[12.5px] text-ink-700 border-t border-slate-200/60 pt-1">
-                        {alert.message_kn}
-                      </p>
-                    )}
-
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/60 pt-2 text-[10px] font-mono text-ink-500">
-                      <span>Channels: SMS, Web Push, In-App Alert</span>
-                      <span>Dispatched by: {alert.sent_by_dept}</span>
-                    </div>
-                  </div>
-                )
-              })
-            )}
-          </div>
+          </form>
+          {savedNotice && <p className="text-xs font-semibold text-on-safe-tint">{t('citizen.savedToast')}</p>}
         </section>
 
-        {/* Local Emergency Services Contacts */}
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-panel">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-safe-soft text-safe-deep">
-              <MapPin className="h-5 w-5" />
-            </span>
-            <div>
-              <h4 className="font-display text-[13px] font-extrabold text-ink-900">Designated Relief Shelter</h4>
-              <p className="text-[11px] text-ink-500">Kairangala Community Hall (260m) · Backup generator &amp; beds</p>
+        {/* Safe Shelters */}
+        <section className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-6">
+          <div className="bg-light-surface-container-lowest rounded-xl border border-light-outline-variant p-4 shadow-sm flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span className="w-10 h-10 rounded-lg bg-light-primary-container text-light-on-primary-container flex items-center justify-center shrink-0">
+                <Tent className="w-5 h-5" />
+              </span>
+              <div className="flex flex-col">
+                <span className="font-headline text-sm font-bold text-light-on-surface">{t('citizen.shelter')}</span>
+                <span className="text-xs text-light-on-surface-variant">{t('citizen.shelterMeta')}</span>
+              </div>
             </div>
+            <span className="font-mono text-xs font-semibold text-light-primary tabular-nums shrink-0">180m</span>
           </div>
 
-          <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-panel">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-telemetry-soft text-telemetry-deep">
-              <Stethoscope className="h-5 w-5" />
-            </span>
-            <div>
-              <h4 className="font-display text-[13px] font-extrabold text-ink-900">Primary Health Centre (PHC)</h4>
-              <p className="text-[11px] text-ink-500">Kairangala Junction PHC · Ambulance hotline: +91 824 2284108</p>
+          <div className="bg-light-surface-container-lowest rounded-xl border border-light-outline-variant p-4 shadow-sm flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span className="w-10 h-10 rounded-lg bg-safe-tint text-on-safe-tint flex items-center justify-center shrink-0">
+                <Hospital className="w-5 h-5" />
+              </span>
+              <div className="flex flex-col">
+                <span className="font-headline text-sm font-bold text-light-on-surface">{t('citizen.phc')}</span>
+                <span className="text-xs text-light-on-surface-variant">{t('citizen.phcMeta')}</span>
+              </div>
             </div>
+            <span className="font-mono text-xs font-semibold text-on-safe-tint tabular-nums shrink-0">340m</span>
           </div>
-        </div>
-
-        {/* Footer */}
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
-          <span className="font-mono text-[9px] uppercase tracking-wider text-ink-400">
-            {houseId} · {houseState.dept_name || 'Fire Station Sector 04'} · Local SQLite Persistence
-          </span>
-          <button
-            type="button"
-            onClick={onSwitch}
-            className="inline-flex items-center gap-1 font-mono text-[9px] font-bold uppercase tracking-wider text-ink-500 hover:text-ink-900"
-          >
-            Switch Account / Sign Out <ArrowRight className="h-3 w-3" />
-          </button>
-        </div>
+        </section>
       </div>
-
-      <StoredRecordsModal
-        open={dbModalOpen}
-        onClose={() => setDbModalOpen(false)}
-        defaultTable="houses_citizens"
-        deptId={profile.assigned_fire_dept_id}
-        role="citizen"
-      />
     </div>
   )
 }

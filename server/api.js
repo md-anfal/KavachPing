@@ -1,119 +1,246 @@
-import { getDb, hashPassword, verifyPassword } from './db.js'
-import crypto from 'node:crypto'
+import { getDb } from './db.js'
+import {
+  blindIndex,
+  decryptPII,
+  encryptPII,
+  hashPassword,
+  isLegacyHash,
+  maskPhone,
+  normalizePhone,
+  signSessionToken,
+  verifyEsp32Key,
+  verifyPassword,
+  verifySessionToken,
+} from './security.js'
+import { dispatchPhoneAlert, getProviderStatus } from './notifier.js'
+import { addSseClient, broadcastSse } from './stream.js'
+
+function sendJson(res, status, data) {
+  res.statusCode = status
+  res.setHeader('Content-Type', 'application/json')
+  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-ESP32-Key')
+  res.end(JSON.stringify(data))
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += chunk
+      if (body.length > 1024 * 1024) {
+        req.destroy()
+      }
+    })
+    req.on('end', () => {
+      try {
+        resolve(body ? JSON.parse(body) : {})
+      } catch {
+        resolve({})
+      }
+    })
+  })
+}
+
+function sanitizeHouseRow(row) {
+  const copy = { ...row }
+  delete copy.password_hash
+  delete copy.phone_hash
+  const plainPhone = decryptPII(copy.phone_number)
+  const plainRem = decryptPII(copy.personal_reminder_phone || plainPhone)
+  copy.phone_masked = maskPhone(plainPhone)
+  copy.phone_number = copy.phone_masked
+  copy.personal_reminder_phone = maskPhone(plainRem)
+  try {
+    copy.telemetry = JSON.parse(copy.telemetry_json)
+  } catch {
+    copy.telemetry = {}
+  }
+  return copy
+}
+
+function addAuditLog(db, eventType, actorId, actorRole, details) {
+  const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+  db.prepare(`
+    INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(logId, eventType, actorId, actorRole, details, new Date().toISOString())
+}
+
+async function notifyLocalityPhones(db, { deptId, nodeId, eventType, title, message, severity = 'CRITICAL' }) {
+  // Collect deduplicated encrypted phone numbers from locality_recipients + houses_citizens in this dept
+  const recipientMap = new Map()
+
+  const localityRows = db.prepare(`
+    SELECT recipient_id, label, phone_enc, phone_masked, phone_hash, language
+    FROM locality_recipients
+    WHERE dept_id = ? AND active = 1
+  `).all(deptId)
+
+  for (const r of localityRows) {
+    if (r.phone_hash && !recipientMap.has(r.phone_hash)) {
+      recipientMap.set(r.phone_hash, {
+        label: r.label,
+        phone_enc: r.phone_enc,
+        phone_masked: r.phone_masked,
+      })
+    }
+  }
+
+  const houseRows = db.prepare(`
+    SELECT house_id, head_of_household, phone_number, phone_hash
+    FROM houses_citizens
+    WHERE assigned_fire_dept_id = ?
+  `).all(deptId)
+
+  for (const h of houseRows) {
+    const plain = decryptPII(h.phone_number)
+    const hash = h.phone_hash || blindIndex(plain)
+    if (plain && !recipientMap.has(hash)) {
+      recipientMap.set(hash, {
+        label: h.head_of_household,
+        phone_enc: h.phone_number,
+        phone_masked: maskPhone(plain),
+      })
+    }
+  }
+
+  const dispatches = []
+  const insertDispatch = db.prepare(`
+    INSERT INTO notification_dispatch_log (
+      dispatch_id, event_type, dept_id, node_id, recipient_masked, channel, provider, delivery_status, message_preview, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+
+  const now = new Date().toISOString()
+  for (const entry of recipientMap.values()) {
+    const res = await dispatchPhoneAlert({
+      toPhoneEncryptedOrPlain: entry.phone_enc,
+      title,
+      message,
+      metadata: { deptId, nodeId, eventType, severity },
+    })
+
+    const dispatchId = `DSP-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`
+    insertDispatch.run(
+      dispatchId,
+      eventType,
+      deptId,
+      nodeId || 'SECTOR',
+      res.recipient_masked || entry.phone_masked,
+      res.channel,
+      res.provider,
+      res.delivery_status,
+      message.slice(0, 220),
+      now,
+    )
+
+    dispatches.push({
+      dispatch_id: dispatchId,
+      label: entry.label,
+      recipient_masked: res.recipient_masked || entry.phone_masked,
+      channel: res.channel,
+      provider: res.provider,
+      delivery_status: res.delivery_status,
+      created_at: now,
+    })
+  }
+
+  broadcastSse('phone_dispatch', { deptId, eventType, count: dispatches.length, dispatches }, { deptId })
+  return dispatches
+}
 
 export async function handleApiRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
   const pathname = url.pathname
   const method = req.method
 
-  // Helper to send JSON responses
-  const sendJson = (status, data) => {
-    res.statusCode = status
-    res.setHeader('Content-Type', 'application/json')
-    res.setHeader('Access-Control-Allow-Origin', '*')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-    res.end(JSON.stringify(data))
-  }
-
   if (method === 'OPTIONS') {
-    return sendJson(200, { ok: true })
+    return sendJson(res, 200, { ok: true })
   }
-
-  // Parse JSON body for POST/PUT requests
-  const readBody = () =>
-    new Promise((resolve) => {
-      let body = ''
-      req.on('data', (chunk) => {
-        body += chunk
-      })
-      req.on('end', () => {
-        try {
-          resolve(body ? JSON.parse(body) : {})
-        } catch {
-          resolve({})
-        }
-      })
-    })
 
   const db = getDb()
+  const auth = verifySessionToken(req, url)
 
   try {
-    // 1. Health check
+    // 1. Health & Provider Capabilities
     if (pathname === '/api/health' && method === 'GET') {
-      return sendJson(200, {
+      return sendJson(res, 200, {
         status: 'ok',
-        engine: 'KavachPing Persistent Engine (SQLite + Node 24)',
+        engine: 'KavachPing Persistent Encrypted Engine (SQLite WAL + AES-256-GCM)',
+        providers: getProviderStatus(),
+        esp32Ready: true,
         uptime: process.uptime(),
         timestamp: new Date().toISOString(),
       })
     }
 
-    // 2. Fire Departments List
+    // 2. Real-Time SSE Stream
+    if (pathname === '/api/stream' && method === 'GET') {
+      const deptId = url.searchParams.get('dept_id') || auth?.dept_id || null
+      addSseClient(req, res, { deptId })
+      return
+    }
+
+    // 3. Fire Departments Public Summary (No secrets)
     if (pathname === '/api/fire-depts' && method === 'GET') {
       const depts = db.prepare(`
         SELECT dept_id, dept_name, coverage_zone, login_id, contact_number, created_at
         FROM fire_departments
         ORDER BY dept_id ASC
       `).all()
-      return sendJson(200, { depts })
+      return sendJson(res, 200, { depts })
     }
 
-    // 3. Fire Safety Department Strict Login (No Self-Registration)
-    if (pathname === '/api/auth/fire-dept/login' && method === 'POST') {
-      const { login_id, password } = await readBody()
+    // 4. Public Gateway Node Directory (Non-PII: only node_id, ward/landmark label, status)
+    if (pathname === '/api/nodes/directory' && method === 'GET') {
+      const rows = db.prepare(`
+        SELECT house_id, node_id, address_landmark, assigned_fire_dept_id, sensor_status
+        FROM houses_citizens
+        ORDER BY node_id ASC
+      `).all()
+      return sendJson(res, 200, { nodes: rows })
+    }
 
+    // 5. Fire Safety Department Strict Login
+    if (pathname === '/api/auth/fire-dept/login' && method === 'POST') {
+      const { login_id, password } = await readBody(req)
       if (!login_id || !password) {
-        return sendJson(400, { error: 'Please provide both Badge / Login ID and Password.' })
+        return sendJson(res, 400, { error: 'Please provide both Officer / Badge ID and Password.' })
       }
 
       const dept = db.prepare('SELECT * FROM fire_departments WHERE login_id = ?').get(login_id.trim().toUpperCase())
-
-      if (!dept) {
-        return sendJson(401, {
-          error: 'Unauthorized: Fire Safety Department access is restricted to verified station credentials only.',
-          code: 'UNAUTHORIZED_STATION_ID',
+      if (!dept || !verifyPassword(password, dept.password_hash)) {
+        return sendJson(res, 401, {
+          error: 'Unauthorized: Check your verified Fire Safety Department Login ID and Password.',
+          code: 'UNAUTHORIZED_STATION',
         })
       }
 
-      if (!verifyPassword(password, dept.password_hash)) {
-        return sendJson(401, {
-          error: 'Invalid password for this Fire Safety Department account. Check station credentials or contact HQ.',
-          code: 'INVALID_STATION_PASSWORD',
-        })
+      if (isLegacyHash(dept.password_hash)) {
+        db.prepare('UPDATE fire_departments SET password_hash = ? WHERE dept_id = ?').run(hashPassword(password), dept.dept_id)
       }
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-      db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        logId,
-        'LOGIN',
-        dept.dept_id,
-        'officer',
-        `Fire Officer authenticated at ${dept.dept_name} (${dept.coverage_zone})`,
-        new Date().toISOString()
-      )
+      addAuditLog(db, 'LOGIN', dept.dept_id, 'officer', `Fire Officer authenticated at ${dept.dept_name}`)
 
-      return sendJson(200, {
-        ok: true,
-        session: {
-          role: 'officer',
-          dept_id: dept.dept_id,
-          dept_name: dept.dept_name,
-          coverage_zone: dept.coverage_zone,
-          login_id: dept.login_id,
-          contact_number: dept.contact_number,
-          officerId: dept.login_id,
-          sector: dept.coverage_zone,
-        },
-      })
+      const session = {
+        role: 'officer',
+        dept_id: dept.dept_id,
+        dept_name: dept.dept_name,
+        coverage_zone: dept.coverage_zone,
+        login_id: dept.login_id,
+        contact_number: dept.contact_number,
+        officerId: dept.login_id,
+        sector: dept.coverage_zone,
+      }
+      const token = signSessionToken(session)
+      return sendJson(res, 200, { ok: true, token, session })
     }
 
-    // 4. Citizen / House Registration
+    // 6. Citizen / House Registration (AES-256-GCM PII Encryption + scrypt password)
     if (pathname === '/api/auth/citizen/register' && method === 'POST') {
-      const body = await readBody()
+      const body = await readBody(req)
       const {
         house_id,
         head_of_household,
@@ -127,163 +254,141 @@ export async function handleApiRequest(req, res) {
       } = body
 
       if (!head_of_household || !phone_number || !address_landmark || !assigned_fire_dept_id || !password) {
-        return sendJson(400, { error: 'Please fill in all required fields (Name, Phone, Address, Covering Fire Dept, Password).' })
+        return sendJson(res, 400, { error: 'Please fill in Name, Phone Number, Address, Fire Station, and Password.' })
       }
 
-      // Check if fire department exists
       const dept = db.prepare('SELECT * FROM fire_departments WHERE dept_id = ?').get(assigned_fire_dept_id)
       if (!dept) {
-        return sendJson(400, { error: 'Selected Fire Safety Department does not exist.' })
+        return sendJson(res, 400, { error: 'Selected Fire Safety Department does not exist.' })
       }
 
-      const finalHouseId = (house_id && house_id.trim()) || `KP-HOUSE-${Math.floor(100 + Math.random() * 900)}`
-      const finalNodeId = `NODE-${Math.floor(10 + Math.random() * 90)}`
+      const normPhone = normalizePhone(phone_number)
+      if (!normPhone || normPhone.length < 10) {
+        return sendJson(res, 400, { error: 'Please enter a valid 10-digit mobile number.' })
+      }
+      const pHash = blindIndex(normPhone)
 
-      // Check unique
-      const existing = db.prepare('SELECT house_id FROM houses_citizens WHERE house_id = ? OR phone_number = ?').get(finalHouseId, phone_number.trim())
+      const finalHouseId = (house_id && house_id.trim()) || `KP-HOUSE-${Math.floor(100 + Math.random() * 900)}`
+      const finalNodeId = `NODE-${Math.floor(10 + Math.random() * 89)}`
+
+      const existing = db.prepare('SELECT house_id FROM houses_citizens WHERE house_id = ? OR phone_hash = ?').get(finalHouseId, pHash)
       if (existing) {
-        return sendJson(409, { error: 'A house with this ID or Phone Number is already registered. Please log in instead.' })
+        return sendJson(res, 409, { error: 'A household with this ID or Phone Number is already registered.' })
       }
 
       const now = new Date().toISOString()
       const defaultTelemetry = JSON.stringify({
-        acoustic: { victim: 0.02, noise: 0.98, db: 32 },
+        acoustic: { victim: 0.03, noise: 0.97, db: 34 },
         seismic: { tilt: 1.2, tap: false, conf: 0.04 },
         gas: 105,
         battery: 95,
         espNowLink: 'ACTIVE',
       })
 
+      const encPhone = encryptPII(normPhone)
       db.prepare(`
         INSERT INTO houses_citizens (
-          house_id, node_id, head_of_household, phone_number, address_landmark,
+          house_id, node_id, head_of_household, phone_number, phone_hash, address_landmark,
           assigned_fire_dept_id, password_hash, vulnerability_notes, structure_type,
           occupants_count, sensor_status, last_rssi_dbm, distance_m, angle_deg,
           gps_coords, telemetry_json, personal_reminder_days, personal_reminder_phone,
           last_updated_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        finalHouseId,
-        finalNodeId,
-        head_of_household.trim(),
-        phone_number.trim(),
-        address_landmark.trim(),
-        assigned_fire_dept_id,
-        hashPassword(password),
+        finalHouseId, finalNodeId, head_of_household.trim(), encPhone, pHash,
+        address_landmark.trim(), assigned_fire_dept_id, hashPassword(password),
         vulnerability_notes ? vulnerability_notes.trim() : 'Standard residential household',
         structure_type ? structure_type.trim() : 'Masonry residential',
-        Number(occupants_count) || 2,
-        'SAFE',
-        -62,
-        Math.floor(80 + Math.random() * 150),
-        Math.floor(-180 + Math.random() * 360),
-        '12.8715° N, 74.8492° E',
-        defaultTelemetry,
-        15,
-        phone_number.trim(),
-        now,
-        now
+        Number(occupants_count) || 2, 'SAFE', -62,
+        Math.floor(80 + Math.random() * 150), Math.floor(-180 + Math.random() * 360),
+        '12.8715° N, 74.8492° E', defaultTelemetry, 15, encPhone, now, now,
       )
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+      // Also enroll phone into locality_recipients for emergency broadcasts
       db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO locality_recipients (
+          recipient_id, dept_id, label, phone_enc, phone_masked, phone_hash, language, role_tag, active, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        logId,
-        'REGISTRATION',
-        finalHouseId,
-        'citizen',
-        `Registered citizen: ${head_of_household.trim()} (${finalHouseId}) assigned to ${dept.dept_name}`,
-        now
+        `REC-${Date.now()}`, assigned_fire_dept_id, head_of_household.trim(),
+        encPhone, maskPhone(normPhone), pHash, 'en', 'HOUSEHOLD', 1, now,
       )
 
-      const savedHouse = db.prepare('SELECT * FROM houses_citizens WHERE house_id = ?').get(finalHouseId)
-      delete savedHouse.password_hash
+      addAuditLog(db, 'REGISTRATION', finalHouseId, 'citizen', `Encrypted household registered (${finalHouseId}) under ${dept.dept_name}`)
 
-      return sendJson(201, {
-        ok: true,
-        message: 'House registration successful! Welcome to KavachPing.',
-        session: {
-          role: 'citizen',
-          house_id: savedHouse.house_id,
-          node_id: savedHouse.node_id,
-          name: savedHouse.head_of_household,
-          phone_number: savedHouse.phone_number,
-          address_landmark: savedHouse.address_landmark,
-          ward: dept.coverage_zone,
-          assigned_fire_dept_id: dept.dept_id,
-          dept_name: dept.dept_name,
-          dept_contact: dept.contact_number,
-          sensor_status: savedHouse.sensor_status,
-          vulnerability_notes: savedHouse.vulnerability_notes,
-          personal_reminder_days: savedHouse.personal_reminder_days,
-          personal_reminder_phone: savedHouse.personal_reminder_phone,
-        },
-      })
+      const session = {
+        role: 'citizen',
+        house_id: finalHouseId,
+        node_id: finalNodeId,
+        name: head_of_household.trim(),
+        phone_masked: maskPhone(normPhone),
+        address_landmark: address_landmark.trim(),
+        ward: dept.coverage_zone,
+        assigned_fire_dept_id: dept.dept_id,
+        dept_name: dept.dept_name,
+        dept_contact: dept.contact_number,
+        sensor_status: 'SAFE',
+        vulnerability_notes: vulnerability_notes ? vulnerability_notes.trim() : 'Standard residential household',
+        personal_reminder_days: 15,
+        personal_reminder_phone: maskPhone(normPhone),
+      }
+      const token = signSessionToken(session)
+      return sendJson(res, 201, { ok: true, token, session })
     }
 
-    // 5. Citizen / House Login
+    // 7. Citizen Login (Supports House ID, Node ID, or Phone Number via Blind Index)
     if (pathname === '/api/auth/citizen/login' && method === 'POST') {
-      const { identifier, password } = await readBody()
-
+      const { identifier, password } = await readBody(req)
       if (!identifier || !password) {
-        return sendJson(400, { error: 'Please enter your House/Node ID or Phone Number and Password.' })
+        return sendJson(res, 400, { error: 'Please enter your House/Node ID or Phone Number and Password.' })
       }
 
       const idClean = identifier.trim()
+      const phoneLookupHash = blindIndex(idClean)
       const house = db.prepare(`
         SELECT * FROM houses_citizens
-        WHERE house_id = ? OR node_id = ? OR phone_number = ?
-      `).get(idClean, idClean, idClean)
+        WHERE house_id = ? OR node_id = ? OR phone_hash = ?
+      `).get(idClean, idClean.toUpperCase(), phoneLookupHash)
 
-      if (!house) {
-        return sendJson(401, { error: 'No registered house found with that ID or Phone Number.' })
+      if (!house || !verifyPassword(password, house.password_hash)) {
+        return sendJson(res, 401, { error: 'Invalid House/Node ID, Phone Number, or Password.' })
       }
 
-      if (!verifyPassword(password, house.password_hash)) {
-        return sendJson(401, { error: 'Incorrect password for this house account.' })
+      if (isLegacyHash(house.password_hash)) {
+        db.prepare('UPDATE houses_citizens SET password_hash = ? WHERE house_id = ?').run(hashPassword(password), house.house_id)
       }
 
       const dept = db.prepare('SELECT * FROM fire_departments WHERE dept_id = ?').get(house.assigned_fire_dept_id)
+      addAuditLog(db, 'LOGIN', house.house_id, 'citizen', `Citizen authenticated: ${house.house_id}`)
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-      db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        logId,
-        'LOGIN',
-        house.house_id,
-        'citizen',
-        `Citizen logged in: ${house.head_of_household} (${house.house_id})`,
-        new Date().toISOString()
-      )
-
-      return sendJson(200, {
-        ok: true,
-        session: {
-          role: 'citizen',
-          house_id: house.house_id,
-          node_id: house.node_id,
-          name: house.head_of_household,
-          phone_number: house.phone_number,
-          address_landmark: house.address_landmark,
-          ward: dept ? dept.coverage_zone : 'Local Ward',
-          assigned_fire_dept_id: house.assigned_fire_dept_id,
-          dept_name: dept ? dept.dept_name : 'Local Fire Station',
-          dept_contact: dept ? dept.contact_number : '101',
-          sensor_status: house.sensor_status,
-          vulnerability_notes: house.vulnerability_notes,
-          personal_reminder_days: house.personal_reminder_days,
-          personal_reminder_phone: house.personal_reminder_phone,
-        },
-      })
+      const safeHouse = sanitizeHouseRow(house)
+      const session = {
+        role: 'citizen',
+        house_id: safeHouse.house_id,
+        node_id: safeHouse.node_id,
+        name: safeHouse.head_of_household,
+        phone_masked: safeHouse.phone_masked,
+        address_landmark: safeHouse.address_landmark,
+        ward: dept ? dept.coverage_zone : 'Sector 04',
+        assigned_fire_dept_id: safeHouse.assigned_fire_dept_id,
+        dept_name: dept ? dept.dept_name : 'Local Fire Station',
+        dept_contact: dept ? dept.contact_number : '101',
+        sensor_status: safeHouse.sensor_status,
+        vulnerability_notes: safeHouse.vulnerability_notes,
+        personal_reminder_days: safeHouse.personal_reminder_days,
+        personal_reminder_phone: safeHouse.personal_reminder_phone,
+      }
+      const token = signSessionToken(session)
+      return sendJson(res, 200, { ok: true, token, session })
     }
 
-    // 6. Houses List (Scoped by Department for Fire Officer)
+    // 8. Houses List (Strictly Scoped + Masked PII)
     if (pathname === '/api/houses' && method === 'GET') {
-      const deptId = url.searchParams.get('dept_id')
+      if (!auth) {
+        return sendJson(res, 401, { error: 'Authentication required to read household telemetry.' })
+      }
+
+      const requestedDept = url.searchParams.get('dept_id')
       const statusFilter = url.searchParams.get('status')
       const search = url.searchParams.get('search')
 
@@ -295,10 +400,15 @@ export async function handleApiRequest(req, res) {
       `
       const params = []
 
-      // Strict department scoping
-      if (deptId) {
-        query += ' AND h.assigned_fire_dept_id = ?'
-        params.push(deptId)
+      if (auth.role === 'citizen') {
+        query += ' AND h.house_id = ?'
+        params.push(auth.house_id)
+      } else {
+        const scopedDept = auth.dept_id || requestedDept
+        if (scopedDept) {
+          query += ' AND h.assigned_fire_dept_id = ?'
+          params.push(scopedDept)
+        }
       }
 
       if (statusFilter && statusFilter !== 'ALL') {
@@ -312,25 +422,17 @@ export async function handleApiRequest(req, res) {
         params.push(s, s, s, s)
       }
 
-      query += ' ORDER BY h.house_id ASC'
-
+      query += ' ORDER BY h.node_id ASC'
       const rows = db.prepare(query).all(...params)
-      const houses = rows.map((r) => {
-        const copy = { ...r }
-        delete copy.password_hash
-        try {
-          copy.telemetry = JSON.parse(copy.telemetry_json)
-        } catch {
-          copy.telemetry = {}
-        }
-        return copy
-      })
-
-      return sendJson(200, { houses, count: houses.length, scopedDeptId: deptId || null })
+      const houses = rows.map(sanitizeHouseRow)
+      return sendJson(res, 200, { houses, count: houses.length })
     }
 
-    // 7. Single House Details
+    // 9. Single House Details (Authorized Citizen Self or Station Officer)
     if (pathname.startsWith('/api/houses/') && !pathname.endsWith('/status') && !pathname.endsWith('/reminder-settings') && method === 'GET') {
+      if (!auth) {
+        return sendJson(res, 401, { error: 'Authentication required.' })
+      }
       const houseId = decodeURIComponent(pathname.replace('/api/houses/', ''))
       const house = db.prepare(`
         SELECT h.*, f.dept_name, f.coverage_zone, f.contact_number as dept_contact
@@ -339,35 +441,35 @@ export async function handleApiRequest(req, res) {
         WHERE h.house_id = ? OR h.node_id = ?
       `).get(houseId, houseId)
 
-      if (!house) {
-        return sendJson(404, { error: 'House not found' })
+      if (!house) return sendJson(res, 404, { error: 'House not found' })
+      if (auth.role === 'citizen' && house.house_id !== auth.house_id) {
+        return sendJson(res, 403, { error: 'Forbidden: cannot access another citizen household record.' })
+      }
+      if (auth.role === 'officer' && house.assigned_fire_dept_id !== auth.dept_id) {
+        return sendJson(res, 403, { error: 'Forbidden: house outside your station coverage zone.' })
       }
 
-      delete house.password_hash
-      try {
-        house.telemetry = JSON.parse(house.telemetry_json)
-      } catch {
-        house.telemetry = {}
-      }
-      return sendJson(200, { house })
+      return sendJson(res, 200, { house: sanitizeHouseRow(house) })
     }
 
-    // 8. Update House Sensor / Emergency Status (SOS, Collapse, Gas, Dispatch, Safe)
+    // 10. Update House Sensor / Emergency Status
     if (pathname.startsWith('/api/houses/') && pathname.endsWith('/status') && method === 'POST') {
+      if (!auth && !verifyEsp32Key(req)) {
+        return sendJson(res, 401, { error: 'Authentication required.' })
+      }
       const houseId = decodeURIComponent(pathname.replace('/api/houses/', '').replace('/status', ''))
-      const body = await readBody()
+      const body = await readBody(req)
       const { status, telemetry, rssi, actor_id, actor_role } = body
 
       const existing = db.prepare('SELECT * FROM houses_citizens WHERE house_id = ? OR node_id = ?').get(houseId, houseId)
-      if (!existing) {
-        return sendJson(404, { error: 'House not found' })
+      if (!existing) return sendJson(res, 404, { error: 'House not found' })
+
+      if (auth?.role === 'citizen' && existing.house_id !== auth.house_id) {
+        return sendJson(res, 403, { error: 'Forbidden' })
       }
 
       const newStatus = status || existing.sensor_status
-      let newTelemetry = existing.telemetry_json
-      if (telemetry) {
-        newTelemetry = JSON.stringify(telemetry)
-      }
+      const newTelemetry = telemetry ? JSON.stringify(telemetry) : existing.telemetry_json
       const newRssi = rssi !== undefined ? Number(rssi) : existing.last_rssi_dbm
       const now = new Date().toISOString()
 
@@ -377,93 +479,361 @@ export async function handleApiRequest(req, res) {
         WHERE house_id = ?
       `).run(newStatus, newTelemetry, newRssi, now, existing.house_id)
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-      db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        logId,
-        'STATUS_CHANGE',
-        actor_id || existing.house_id,
-        actor_role || 'system',
-        `House ${existing.house_id} status changed from ${existing.sensor_status} to ${newStatus}`,
-        now
-      )
+      addAuditLog(db, 'STATUS_CHANGE', actor_id || existing.house_id, actor_role || auth?.role || 'system', `${existing.house_id} -> ${newStatus}`)
 
-      return sendJson(200, {
-        ok: true,
-        house_id: existing.house_id,
-        status: newStatus,
-        last_updated_at: now,
-      })
+      let dispatches = []
+      if (newStatus === 'CITIZEN_SOS') {
+        dispatches = await notifyLocalityPhones(db, {
+          deptId: existing.assigned_fire_dept_id,
+          nodeId: existing.node_id,
+          eventType: 'CITIZEN_SOS',
+          title: `SOS ALERT · ${existing.node_id}`,
+          message: `KavachPing SOS from ${existing.head_of_household} at ${existing.address_landmark} (${existing.gps_coords}). Respond immediately.`,
+          severity: 'CRITICAL',
+        })
+      }
+
+      broadcastSse('house_status', { house_id: existing.house_id, node_id: existing.node_id, status: newStatus }, { deptId: existing.assigned_fire_dept_id })
+
+      return sendJson(res, 200, { ok: true, house_id: existing.house_id, status: newStatus, dispatches })
     }
 
-    // 9. Update Citizen Personal Reminder Settings
+    // 11. Citizen Personal Reminder Settings (Encrypted Phone Storage)
     if (pathname.startsWith('/api/houses/') && pathname.endsWith('/reminder-settings') && method === 'POST') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
       const houseId = decodeURIComponent(pathname.replace('/api/houses/', '').replace('/reminder-settings', ''))
-      const body = await readBody()
+      const body = await readBody(req)
       const { days, phone } = body
 
       const existing = db.prepare('SELECT * FROM houses_citizens WHERE house_id = ? OR node_id = ?').get(houseId, houseId)
-      if (!existing) {
-        return sendJson(404, { error: 'House not found' })
+      if (!existing) return sendJson(res, 404, { error: 'House not found' })
+      if (auth.role === 'citizen' && existing.house_id !== auth.house_id) {
+        return sendJson(res, 403, { error: 'Forbidden' })
       }
 
+      const norm = phone ? normalizePhone(phone) : decryptPII(existing.phone_number)
       const now = new Date().toISOString()
+
       db.prepare(`
         UPDATE houses_citizens
         SET personal_reminder_days = ?, personal_reminder_phone = ?, last_updated_at = ?
         WHERE house_id = ?
-      `).run(Number(days) || 15, (phone || existing.phone_number).trim(), now, existing.house_id)
+      `).run(Number(days) || 15, encryptPII(norm), now, existing.house_id)
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-      db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        logId,
-        'REMINDER_SETTINGS',
-        existing.house_id,
-        'citizen',
-        `Personal safety reminder configured every ${days || 15} days for ${phone || existing.phone_number}`,
-        now
-      )
-
-      return sendJson(200, { ok: true, message: 'Personal reminder preferences saved to database.' })
+      addAuditLog(db, 'REMINDER_SETTINGS', existing.house_id, 'citizen', `Updated reminder cadence (${days || 15}d) for ${maskPhone(norm)}`)
+      return sendJson(res, 200, { ok: true, phone_masked: maskPhone(norm) })
     }
 
-    // 10. Phone Reminders and Alerts: List
+    // 12. Locality Phone Recipients Management (Pre-seeded with +91 7338656151 + add 2-3+ real numbers)
+    if (pathname === '/api/recipients' && method === 'GET') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id || url.searchParams.get('dept_id') || 'FD-SEC-04'
+      const rows = db.prepare(`
+        SELECT recipient_id, dept_id, label, phone_masked, language, role_tag, active, created_at
+        FROM locality_recipients
+        WHERE dept_id = ?
+        ORDER BY created_at ASC
+      `).all(deptId)
+      return sendJson(res, 200, { recipients: rows, providers: getProviderStatus() })
+    }
+
+    if (pathname === '/api/recipients' && method === 'POST') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      const { label, phone, language = 'en', role_tag = 'LOCAL_RESIDENT' } = await readBody(req)
+      const norm = normalizePhone(phone)
+      if (!norm || norm.length < 10) {
+        return sendJson(res, 400, { error: 'Please enter a valid 10-digit phone number (e.g. 7338656151).' })
+      }
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id || 'FD-SEC-04'
+      const hash = blindIndex(norm)
+      const existing = db.prepare('SELECT recipient_id FROM locality_recipients WHERE phone_hash = ? AND dept_id = ?').get(hash, deptId)
+      if (existing) {
+        return sendJson(res, 409, { error: 'This phone number is already registered in this locality.' })
+      }
+
+      const recipientId = `REC-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`
+      const now = new Date().toISOString()
+      const masked = maskPhone(norm)
+      db.prepare(`
+        INSERT INTO locality_recipients (
+          recipient_id, dept_id, label, phone_enc, phone_masked, phone_hash, language, role_tag, active, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(
+        recipientId, deptId, (label || 'Locality Contact').trim(),
+        encryptPII(norm), masked, hash, language, role_tag, now,
+      )
+
+      addAuditLog(db, 'RECIPIENT_ADDED', auth.login_id || auth.house_id, auth.role, `Added encrypted locality phone ${masked}`)
+      return sendJson(res, 201, {
+        ok: true,
+        recipient: { recipient_id: recipientId, dept_id: deptId, label: (label || 'Locality Contact').trim(), phone_masked: masked, language, role_tag, active: 1, created_at: now },
+      })
+    }
+
+    if (pathname.startsWith('/api/recipients/') && !pathname.endsWith('/test') && method === 'DELETE') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      const recId = decodeURIComponent(pathname.replace('/api/recipients/', ''))
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id
+      db.prepare('DELETE FROM locality_recipients WHERE recipient_id = ? AND dept_id = ?').run(recId, deptId)
+      return sendJson(res, 200, { ok: true })
+    }
+
+    if (pathname === '/api/recipients/test' && method === 'POST') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id || 'FD-SEC-04'
+      const dispatches = await notifyLocalityPhones(db, {
+        deptId,
+        nodeId: 'TEST-VERIFY',
+        eventType: 'TEST_PHONE_VERIFY',
+        title: 'KavachPing Test Alert',
+        message: 'KavachPing Verification: Your locality phone alert line is active for Sector 04 landslide & SOS dispatches.',
+        severity: 'INFO',
+      })
+      return sendJson(res, 200, { ok: true, count: dispatches.length, dispatches, providers: getProviderStatus() })
+    }
+
+    // 13. Notification Dispatch Logs
+    if (pathname === '/api/notifications/logs' && method === 'GET') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id || 'FD-SEC-04'
+      const logs = db.prepare(`
+        SELECT * FROM notification_dispatch_log
+        WHERE dept_id = ?
+        ORDER BY created_at DESC
+        LIMIT 30
+      `).all(deptId)
+      return sendJson(res, 200, { logs, providers: getProviderStatus() })
+    }
+
+    // 14. REAL ESP32 TELEMETRY HEARTBEAT ENDPOINT
+    if (pathname === '/api/esp32/heartbeat' && method === 'POST') {
+      const body = await readBody(req)
+      if (!verifyEsp32Key(req, body) && auth?.role !== 'officer') {
+        return sendJson(res, 401, { error: 'Invalid or missing X-ESP32-Key hardware credential.' })
+      }
+
+      const {
+        node_id = 'NODE-01',
+        dept_id = 'FD-SEC-04',
+        rssi = -58,
+        tilt_deg = 1.5,
+        gas_ppm = 115,
+        acoustic_db = 36,
+        victim_conf = 0.04,
+        tap = false,
+        battery = 92,
+      } = body
+
+      const house = db.prepare('SELECT * FROM houses_citizens WHERE node_id = ? OR house_id = ?').get(node_id, node_id)
+      const targetDept = house?.assigned_fire_dept_id || dept_id
+      const now = new Date().toISOString()
+
+      let autoStatus = 'SAFE'
+      if (Number(tilt_deg) >= 28 || tap) autoStatus = 'COLLAPSE_ALERT'
+      else if (Number(gas_ppm) >= 450) autoStatus = 'GAS_ALERT'
+
+      const telemetryObj = {
+        acoustic: { victim: Number(victim_conf), noise: Math.max(0, 1 - Number(victim_conf)), db: Number(acoustic_db) },
+        seismic: { tilt: Number(tilt_deg), tap: Boolean(tap), conf: Number(victim_conf) },
+        gas: Number(gas_ppm),
+        battery: Number(battery),
+        espNowLink: 'LIVE_HARDWARE',
+      }
+
+      if (house) {
+        db.prepare(`
+          UPDATE houses_citizens
+          SET sensor_status = ?, last_rssi_dbm = ?, telemetry_json = ?, last_updated_at = ?
+          WHERE house_id = ?
+        `).run(autoStatus, Number(rssi), JSON.stringify(telemetryObj), now, house.house_id)
+      }
+
+      db.prepare(`
+        INSERT INTO esp32_packets (
+          packet_id, node_id, dept_id, event_type, rssi_dbm, tilt_deg, gas_ppm, acoustic_db, victim_conf, battery_pct, raw_json, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        `PKT-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+        node_id, targetDept, autoStatus, Number(rssi), Number(tilt_deg), Number(gas_ppm),
+        Number(acoustic_db), Number(victim_conf), Number(battery), JSON.stringify(body), now,
+      )
+
+      broadcastSse('esp32_telemetry', {
+        node_id,
+        dept_id: targetDept,
+        status: autoStatus,
+        rssi: Number(rssi),
+        telemetry: telemetryObj,
+        received_at: now,
+      }, { deptId: targetDept })
+
+      return sendJson(res, 200, { ok: true, node_id, status: autoStatus, received_at: now })
+    }
+
+    // 15. REAL ESP32 EMERGENCY EVENT ENDPOINT (Includes LANDSLIDE_LARGE_SCALE -> Notifies ALL locality phones!)
+    if (pathname === '/api/esp32/event' && method === 'POST') {
+      const body = await readBody(req)
+      if (!verifyEsp32Key(req, body) && auth?.role !== 'officer') {
+        return sendJson(res, 401, { error: 'Invalid or missing X-ESP32-Key hardware credential.' })
+      }
+
+      const {
+        node_id = 'NODE-01',
+        dept_id = 'FD-SEC-04',
+        event_type = 'LANDSLIDE_LARGE_SCALE',
+        tilt_deg = 38.6,
+        gas_ppm = 140,
+        victim_conf = 0.94,
+        rssi = -42,
+        locality = 'Hillside Lane · Sector 04',
+      } = body
+
+      const triggerHouse = db.prepare('SELECT * FROM houses_citizens WHERE node_id = ? OR house_id = ?').get(node_id, node_id)
+      const targetDept = triggerHouse?.assigned_fire_dept_id || dept_id
+      const now = new Date().toISOString()
+
+      db.prepare(`
+        INSERT INTO esp32_packets (
+          packet_id, node_id, dept_id, event_type, rssi_dbm, tilt_deg, gas_ppm, acoustic_db, victim_conf, battery_pct, raw_json, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        `EVT-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+        node_id, targetDept, event_type, Number(rssi), Number(tilt_deg), Number(gas_ppm),
+        82, Number(victim_conf), 91, JSON.stringify(body), now,
+      )
+
+      if (event_type === 'LANDSLIDE_LARGE_SCALE') {
+        // 1. Update every node in this locality to LANDSLIDE_ALERT
+        const landslideTelemetry = JSON.stringify({
+          acoustic: { victim: Number(victim_conf), noise: 0.08, db: 82 },
+          seismic: { tilt: Number(tilt_deg), tap: true, conf: Number(victim_conf) },
+          gas: Number(gas_ppm),
+          battery: 91,
+          espNowLink: 'LANDSLIDE_LOCK',
+        })
+
+        db.prepare(`
+          UPDATE houses_citizens
+          SET sensor_status = 'LANDSLIDE_ALERT', last_updated_at = ?
+          WHERE assigned_fire_dept_id = ?
+        `).run(now, targetDept)
+
+        if (triggerHouse) {
+          db.prepare(`
+            UPDATE houses_citizens
+            SET telemetry_json = ?, last_rssi_dbm = ?
+            WHERE house_id = ?
+          `).run(landslideTelemetry, Number(rssi), triggerHouse.house_id)
+        }
+
+        // 2. Store 4-language locality evacuation broadcast
+        const alertId = `ALR-LS-${Date.now()}`
+        const msgEn = `LARGE-SCALE LANDSLIDE ALERT (${node_id}, ${locality}): Tilt ${tilt_deg}°. Evacuate immediately to Gov School / Community Hall Relief Shelter!`
+        const msgKn = `ಬೃಹತ್ ಭೂಕುಸಿತ ಎಚ್ಚರಿಕೆ (${node_id}, ${locality}): ${tilt_deg}° ಟಿಲ್ಟ್ ಪತ್ತೆಯಾಗಿದೆ. ತಕ್ಷಣವೇ ಸರ್ಕಾರಿ ಶಾಲೆ / ಸಮುದಾಯ ಭವನ ಪರಿಹಾರ ಕೇಂದ್ರಕ್ಕೆ ತೆರಳಿ!`
+        const msgHi = `बड़े पैमाने पर भूस्खलन चेतावनी (${node_id}, ${locality}): ${tilt_deg}° झुकाव। तुरंत सरकारी स्कूल / सामुदायिक राहत आश्रय की ओर निकलें!`
+        const msgTcy = `ಮಲ್ಲ ಗುಡ್ಡೆ ಜರಿಪು ಎಚ್ಚರಿಕೆ (${node_id}, ${locality}): ${tilt_deg}° ಟಿಲ್ಟ್ ತೋಜುದುಂಡು. ಒಟ್ಟಾರೆ ಸರ್ಕಾರಿ ಶಾಲೆ / ಸಮುದಾಯ ಭವನ ಆಶ್ರಯೊಗು ಪೋಲೆ!`
+
+        db.prepare(`
+          INSERT INTO phone_reminders_and_alerts (
+            alert_id, target_fire_dept_id, target_house_ids, alert_type,
+            message_en, message_kn, message_hi, message_tcy, delivery_channels, sent_by_dept, created_at, acknowledged_by_houses
+          ) VALUES (?, ?, 'ALL_COVERED_HOUSES', 'LANDSLIDE_EVACUATION', ?, ?, ?, ?, ?, ?, ?, '[]')
+        `).run(
+          alertId, targetDept, msgEn, msgKn, msgHi, msgTcy,
+          JSON.stringify(['SMS / Phone Alert', 'ESP-NOW Mesh', 'In-App Push']),
+          `ESP32-${node_id}`, now,
+        )
+
+        // 3. Notify ALL registered locality phone numbers (including 7338656151 + added numbers)
+        const dispatches = await notifyLocalityPhones(db, {
+          deptId: targetDept,
+          nodeId: node_id,
+          eventType: 'LANDSLIDE_LARGE_SCALE',
+          title: `CRITICAL LANDSLIDE · ${locality}`,
+          message: `${msgEn} Coords: ${triggerHouse?.gps_coords || '12.8721° N, 74.8483° E'}`,
+          severity: 'CRITICAL',
+        })
+
+        addAuditLog(db, 'LANDSLIDE_LOCALITY_ALERT', node_id, 'esp32', `Large-scale landslide triggered by ${node_id}; notified ${dispatches.length} locality phone(s).`)
+
+        broadcastSse('landslide_alert', {
+          alert_id: alertId,
+          node_id,
+          dept_id: targetDept,
+          tilt_deg: Number(tilt_deg),
+          locality,
+          dispatches_count: dispatches.length,
+          message_en: msgEn,
+          message_kn: msgKn,
+          message_hi: msgHi,
+          message_tcy: msgTcy,
+        }, { deptId: targetDept })
+
+        return sendJson(res, 200, {
+          ok: true,
+          event_type,
+          alert_id: alertId,
+          notified_count: dispatches.length,
+          dispatches,
+        })
+      }
+
+      // Single-node collapse / gas / safe event
+      if (triggerHouse) {
+        const nextStatus = event_type === 'SAFE' ? 'SAFE' : event_type
+        const tel = JSON.stringify({
+          acoustic: { victim: Number(victim_conf), noise: Math.max(0, 1 - Number(victim_conf)), db: event_type === 'SAFE' ? 35 : 78 },
+          seismic: { tilt: Number(tilt_deg), tap: event_type === 'COLLAPSE_ALERT', conf: Number(victim_conf) },
+          gas: Number(gas_ppm),
+          battery: 90,
+          espNowLink: 'LIVE_HARDWARE',
+        })
+        db.prepare(`
+          UPDATE houses_citizens
+          SET sensor_status = ?, telemetry_json = ?, last_rssi_dbm = ?, last_updated_at = ?
+          WHERE house_id = ?
+        `).run(nextStatus, tel, Number(rssi), now, triggerHouse.house_id)
+
+        let dispatches = []
+        if (nextStatus === 'COLLAPSE_ALERT' || nextStatus === 'GAS_ALERT') {
+          dispatches = await notifyLocalityPhones(db, {
+            deptId: targetDept,
+            nodeId: triggerHouse.node_id,
+            eventType: nextStatus,
+            title: `${nextStatus} · ${triggerHouse.node_id}`,
+            message: `ESP32 ${triggerHouse.node_id} (${triggerHouse.address_landmark}): ${nextStatus}. Tilt ${tilt_deg}°, Gas ${gas_ppm} ppm.`,
+            severity: 'CRITICAL',
+          })
+        }
+
+        broadcastSse('esp32_telemetry', { node_id: triggerHouse.node_id, dept_id: targetDept, status: nextStatus }, { deptId: targetDept })
+        return sendJson(res, 200, { ok: true, node_id: triggerHouse.node_id, status: nextStatus, notified_count: dispatches.length, dispatches })
+      }
+
+      return sendJson(res, 200, { ok: true, event_type, recorded: true })
+    }
+
+    // 16. Alerts List
     if (pathname === '/api/alerts' && method === 'GET') {
-      const deptId = url.searchParams.get('dept_id')
-      const houseId = url.searchParams.get('house_id')
+      const deptId = url.searchParams.get('dept_id') || auth?.dept_id || auth?.assigned_fire_dept_id
+      const houseId = url.searchParams.get('house_id') || auth?.house_id
 
       let query = 'SELECT * FROM phone_reminders_and_alerts WHERE 1=1'
       const params = []
-
       if (deptId) {
         query += ' AND target_fire_dept_id = ?'
         params.push(deptId)
       }
-
-      query += ' ORDER BY created_at DESC'
+      query += ' ORDER BY created_at DESC LIMIT 30'
 
       const rows = db.prepare(query).all(...params)
       const alerts = rows.map((r) => {
         const item = { ...r }
-        try {
-          item.delivery_channels = JSON.parse(item.delivery_channels)
-        } catch {
-          item.delivery_channels = ['SMS', 'In-App']
-        }
-        try {
-          item.acknowledged_by_houses = JSON.parse(item.acknowledged_by_houses)
-        } catch {
-          item.acknowledged_by_houses = []
-        }
+        try { item.delivery_channels = JSON.parse(item.delivery_channels) } catch { item.delivery_channels = ['SMS', 'In-App'] }
+        try { item.acknowledged_by_houses = JSON.parse(item.acknowledged_by_houses) } catch { item.acknowledged_by_houses = [] }
         return item
       })
 
-      // If houseId is supplied, filter alerts that target this house or ALL_COVERED_HOUSES
       let filtered = alerts
       if (houseId) {
         filtered = alerts.filter((a) => {
@@ -472,60 +842,54 @@ export async function handleApiRequest(req, res) {
             const arr = JSON.parse(a.target_house_ids)
             return Array.isArray(arr) && (arr.includes(houseId) || arr.includes('ALL'))
           } catch {
-            return a.target_house_ids.includes(houseId)
+            return String(a.target_house_ids || '').includes(houseId)
           }
         })
       }
-
-      return sendJson(200, { alerts: filtered, total: filtered.length })
+      return sendJson(res, 200, { alerts: filtered, total: filtered.length })
     }
 
-    // 11. Phone Reminders and Alerts: Send (Targeted or Broadcast)
+    // 17. Send Alert / Evacuation Broadcast (Also triggers locality phone delivery)
     if (pathname === '/api/alerts' && method === 'POST') {
-      const body = await readBody()
+      if (!auth || auth.role !== 'officer') {
+        return sendJson(res, 401, { error: 'Officer authentication required to transmit broadcasts.' })
+      }
+      const body = await readBody(req)
       const {
         target_fire_dept_id,
-        target_house_ids, // "ALL_COVERED_HOUSES" or ["KP-HOUSE-101"]
+        target_house_ids,
         alert_type,
         message_en,
         message_kn,
+        message_hi,
+        message_tcy,
         delivery_channels,
         sent_by_dept,
       } = body
 
-      if (!target_fire_dept_id || !alert_type || !message_en) {
-        return sendJson(400, { error: 'Missing required broadcast/reminder parameters.' })
+      const deptId = auth.dept_id || target_fire_dept_id
+      if (!deptId || !alert_type || !message_en) {
+        return sendJson(res, 400, { error: 'Missing required broadcast parameters.' })
       }
 
       const alertId = `ALR-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`
-      const channelsJson = JSON.stringify(delivery_channels || ['In-App Push', 'SMS / Phone Alert', 'Web Push'])
+      const channelsJson = JSON.stringify(delivery_channels || ['In-App Push', 'SMS / Phone Alert', 'ESP-NOW Mesh'])
       const targetHousesJson = typeof target_house_ids === 'string' ? target_house_ids : JSON.stringify(target_house_ids || 'ALL_COVERED_HOUSES')
       const now = new Date().toISOString()
 
       db.prepare(`
         INSERT INTO phone_reminders_and_alerts (
           alert_id, target_fire_dept_id, target_house_ids, alert_type,
-          message_en, message_kn, delivery_channels, sent_by_dept, created_at, acknowledged_by_houses
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          message_en, message_kn, message_hi, message_tcy, delivery_channels, sent_by_dept, created_at, acknowledged_by_houses
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
       `).run(
-        alertId,
-        target_fire_dept_id,
-        targetHousesJson,
-        alert_type,
-        message_en,
-        message_kn || message_en,
-        channelsJson,
-        sent_by_dept || 'FIRE-COMMAND',
-        now,
-        '[]'
+        alertId, deptId, targetHousesJson, alert_type,
+        message_en, message_kn || message_en, message_hi || message_en, message_tcy || message_kn || message_en,
+        channelsJson, sent_by_dept || auth.login_id, now,
       )
 
-      // If alert_type is RESCUE_DISPATCHED, update target house state
-      if (alert_type === 'RESCUE_DISPATCHED') {
-        let targets = []
-        if (target_house_ids !== 'ALL_COVERED_HOUSES') {
-          targets = Array.isArray(target_house_ids) ? target_house_ids : [target_house_ids]
-        }
+      if (alert_type === 'RESCUE_DISPATCHED' && target_house_ids !== 'ALL_COVERED_HOUSES') {
+        const targets = Array.isArray(target_house_ids) ? target_house_ids : [target_house_ids]
         for (const tid of targets) {
           db.prepare(`
             UPDATE houses_citizens
@@ -535,116 +899,76 @@ export async function handleApiRequest(req, res) {
         }
       }
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-      db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        logId,
-        'ALERT_BROADCAST',
-        sent_by_dept || 'FIRE-COMMAND',
-        'officer',
-        `Broadcast alert [${alert_type}] sent to ${targetHousesJson} under ${target_fire_dept_id}`,
-        now
-      )
+      const dispatches = await notifyLocalityPhones(db, {
+        deptId,
+        nodeId: target_house_ids === 'ALL_COVERED_HOUSES' ? 'ALL_LOCALITY' : String(target_house_ids),
+        eventType: alert_type,
+        title: `KavachPing ${alert_type}`,
+        message: message_en,
+        severity: alert_type === 'EVACUATION_WARNING' ? 'CRITICAL' : 'HIGH',
+      })
 
-      return sendJson(201, {
+      addAuditLog(db, 'ALERT_BROADCAST', auth.login_id, 'officer', `Broadcast [${alert_type}] sent to ${dispatches.length} phone(s)`)
+      broadcastSse('alert_broadcast', { alert_id: alertId, alert_type, deptId, message_en }, { deptId })
+
+      return sendJson(res, 201, {
         ok: true,
         alert_id: alertId,
-        message: 'Phone reminder and emergency broadcast logged and delivered successfully.',
+        notified_count: dispatches.length,
+        dispatches,
       })
     }
 
-    // 12. Citizen Acknowledge Alert ("I Am Safe")
+    // 18. Citizen Acknowledge Alert ("I Am Safe")
     if (pathname.startsWith('/api/alerts/') && pathname.endsWith('/acknowledge') && method === 'POST') {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
       const alertId = decodeURIComponent(pathname.replace('/api/alerts/', '').replace('/acknowledge', ''))
-      const body = await readBody()
-      const { house_id, citizen_name } = body
+      const body = await readBody(req)
+      const houseId = auth.role === 'citizen' ? auth.house_id : body.house_id
+      const citizenName = body.citizen_name || auth.name || houseId
 
-      if (!house_id) {
-        return sendJson(400, { error: 'house_id is required to acknowledge an alert.' })
-      }
+      if (!houseId) return sendJson(res, 400, { error: 'house_id is required.' })
 
       const alert = db.prepare('SELECT * FROM phone_reminders_and_alerts WHERE alert_id = ?').get(alertId)
-      if (!alert) {
-        return sendJson(404, { error: 'Alert not found' })
-      }
+      if (!alert) return sendJson(res, 404, { error: 'Alert not found' })
 
       let acks = []
-      try {
-        acks = JSON.parse(alert.acknowledged_by_houses)
-      } catch {
-        acks = []
-      }
-
+      try { acks = JSON.parse(alert.acknowledged_by_houses) } catch { acks = [] }
       const now = new Date().toISOString()
-      const existingAck = acks.find((a) => a.house_id === house_id)
-      if (!existingAck) {
-        acks.push({
-          house_id,
-          citizen_name: citizen_name || house_id,
-          acknowledged_at: now,
-          status: 'SAFE_ACKNOWLEDGED',
-        })
+      if (!acks.some((a) => a.house_id === houseId)) {
+        acks.push({ house_id: houseId, citizen_name: citizenName, acknowledged_at: now, status: 'SAFE_ACKNOWLEDGED' })
       }
 
-      db.prepare(`
-        UPDATE phone_reminders_and_alerts
-        SET acknowledged_by_houses = ?
-        WHERE alert_id = ?
-      `).run(JSON.stringify(acks), alertId)
-
-      // Also ensure the house is recorded as SAFE in houses_citizens if it was not under rescue
+      db.prepare('UPDATE phone_reminders_and_alerts SET acknowledged_by_houses = ? WHERE alert_id = ?').run(JSON.stringify(acks), alertId)
       db.prepare(`
         UPDATE houses_citizens
         SET sensor_status = 'SAFE', last_updated_at = ?
         WHERE house_id = ? OR node_id = ?
-      `).run(now, house_id, house_id)
+      `).run(now, houseId, houseId)
 
-      const logId = `LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-      db.prepare(`
-        INSERT INTO audit_logs (log_id, event_type, actor_id, actor_role, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        logId,
-        'ACKNOWLEDGE',
-        house_id,
-        'citizen',
-        `Citizen ${house_id} acknowledged alert ${alertId} as SAFE`,
-        now
-      )
-
-      return sendJson(200, {
-        ok: true,
-        message: 'Acknowledgment recorded. Fire Safety Command updated.',
-        acknowledged_at: now,
-      })
+      addAuditLog(db, 'ACKNOWLEDGE', houseId, auth.role, `Acknowledged ${alertId} as SAFE`)
+      return sendJson(res, 200, { ok: true, acknowledged_at: now })
     }
 
-    // 13. Stored Records & Live Data Lookup Inspector
+    // 19. Protected Database Inspector (Authenticated & Privacy-Masked)
     if (pathname === '/api/records/lookup' && method === 'GET') {
+      if (!auth) {
+        return sendJson(res, 401, { error: 'Sign in as a Citizen or Fire Officer to inspect encrypted database records.' })
+      }
+
       const table = url.searchParams.get('table') || 'all'
-      const deptId = url.searchParams.get('dept_id')
       const search = url.searchParams.get('search')
+      const scopedDept = auth.dept_id || auth.assigned_fire_dept_id
 
       const result = {
-        database_file: 'kavachping.db',
+        database_file: 'kavachping.db (AES-256-GCM Phone Encryption Active)',
         retrieved_at: new Date().toISOString(),
       }
 
       if (table === 'all' || table === 'fire_departments') {
-        let q = 'SELECT dept_id, dept_name, coverage_zone, login_id, contact_number, created_at FROM fire_departments WHERE 1=1'
-        const p = []
-        if (deptId) {
-          q += ' AND dept_id = ?'
-          p.push(deptId)
-        }
-        if (search) {
-          q += ' AND (dept_id LIKE ? OR dept_name LIKE ? OR coverage_zone LIKE ? OR login_id LIKE ?)'
-          const s = `%${search}%`
-          p.push(s, s, s, s)
-        }
-        result.fire_departments = db.prepare(q).all(...p)
+        result.fire_departments = db.prepare(
+          'SELECT dept_id, dept_name, coverage_zone, login_id, contact_number, created_at FROM fire_departments ORDER BY dept_id ASC'
+        ).all()
       }
 
       if (table === 'all' || table === 'houses_citizens') {
@@ -656,62 +980,47 @@ export async function handleApiRequest(req, res) {
           FROM houses_citizens WHERE 1=1
         `
         const p = []
-        if (deptId) {
+        if (auth.role === 'citizen') {
+          q += ' AND house_id = ?'
+          p.push(auth.house_id)
+        } else if (scopedDept) {
           q += ' AND assigned_fire_dept_id = ?'
-          p.push(deptId)
+          p.push(scopedDept)
         }
         if (search) {
-          q += ' AND (house_id LIKE ? OR node_id LIKE ? OR head_of_household LIKE ? OR phone_number LIKE ? OR address_landmark LIKE ?)'
+          q += ' AND (house_id LIKE ? OR node_id LIKE ? OR head_of_household LIKE ? OR address_landmark LIKE ?)'
           const s = `%${search}%`
-          p.push(s, s, s, s, s)
+          p.push(s, s, s, s)
         }
-        q += ' ORDER BY house_id ASC'
-        result.houses_citizens = db.prepare(q).all(...p)
+        q += ' ORDER BY node_id ASC'
+        result.houses_citizens = db.prepare(q).all(...p).map(sanitizeHouseRow)
       }
 
       if (table === 'all' || table === 'phone_reminders_and_alerts') {
-        let q = 'SELECT * FROM phone_reminders_and_alerts WHERE 1=1'
-        const p = []
-        if (deptId) {
-          q += ' AND target_fire_dept_id = ?'
-          p.push(deptId)
-        }
-        if (search) {
-          q += ' AND (alert_id LIKE ? OR alert_type LIKE ? OR message_en LIKE ?)'
-          const s = `%${search}%`
-          p.push(s, s, s)
-        }
-        q += ' ORDER BY created_at DESC'
-        const alerts = db.prepare(q).all(...p)
-        result.phone_reminders_and_alerts = alerts.map((a) => {
-          try {
-            a.delivery_channels = JSON.parse(a.delivery_channels)
-          } catch {}
-          try {
-            a.acknowledged_by_houses = JSON.parse(a.acknowledged_by_houses)
-          } catch {}
+        const rows = db.prepare('SELECT * FROM phone_reminders_and_alerts WHERE target_fire_dept_id = ? ORDER BY created_at DESC LIMIT 30').all(scopedDept)
+        result.phone_reminders_and_alerts = rows.map((a) => {
+          try { a.delivery_channels = JSON.parse(a.delivery_channels) } catch {}
+          try { a.acknowledged_by_houses = JSON.parse(a.acknowledged_by_houses) } catch {}
           return a
         })
       }
 
-      if (table === 'all' || table === 'audit_logs') {
-        let q = 'SELECT * FROM audit_logs WHERE 1=1'
-        const p = []
-        if (search) {
-          q += ' AND (event_type LIKE ? OR actor_id LIKE ? OR details LIKE ?)'
-          const s = `%${search}%`
-          p.push(s, s, s)
-        }
-        q += ' ORDER BY timestamp DESC LIMIT 50'
-        result.audit_logs = db.prepare(q).all(...p)
+      if (table === 'all' || table === 'notification_dispatch_log') {
+        result.notification_dispatch_log = db.prepare(
+          'SELECT * FROM notification_dispatch_log WHERE dept_id = ? ORDER BY created_at DESC LIMIT 30'
+        ).all(scopedDept)
       }
 
-      return sendJson(200, result)
+      if (table === 'all' || table === 'audit_logs') {
+        result.audit_logs = db.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 50').all()
+      }
+
+      return sendJson(res, 200, result)
     }
 
-    return sendJson(404, { error: `Endpoint not found: ${method} ${pathname}` })
+    return sendJson(res, 404, { error: `Endpoint not found: ${method} ${pathname}` })
   } catch (err) {
     console.error('API Error:', err)
-    return sendJson(500, { error: 'Internal Server Error', details: err.message })
+    return sendJson(res, 500, { error: 'Internal Server Error' })
   }
 }

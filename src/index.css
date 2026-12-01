@@ -23,8 +23,7 @@
     color: #0b0f14;
   }
 
-  \
- :focus-visible {
+  :focus-visible {
     outline: 2px solid #2563eb;
     outline-offset: 2px;
   }
@@ -54,7 +53,13 @@
   }
 
   .btn {
-    @apply inline-flex select-none items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs font-semibold leading-none transition-[background-color, border-color, color, box-shadow, transform] duration-150 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-inherit;
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs font-semibold leading-none disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-inherit;
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      box-shadow 150ms ease,
+      transform 150ms ease;
   }
 
   .btn:active:not(:disabled) {
@@ -96,7 +101,7 @@
 
 @layer utilities {
   .font-kn {
-    font-family: 'Noto Sans Kannada', 'Nirmala UI', 'Tunga', 'Noto Sans', sans-serif;
+    font-family: 'Noto Sans Kannada', 'Noto Sans Devanagari', 'Nirmala UI', 'Tunga', 'Noto Sans', sans-serif;
   }
 
   .num {
