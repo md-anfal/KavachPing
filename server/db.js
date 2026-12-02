@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import {
@@ -12,8 +13,20 @@ import {
 
 export { hashPassword, verifyPassword }
 
-const DB_PATH = join(process.cwd(), 'kavachping.db')
+const DB_DIR = process.env.VERCEL ? '/tmp' : process.cwd()
+const DB_PATH = join(DB_DIR, 'kavachping.db')
 let dbInstance = null
+
+function getInitialSeedPassword() {
+  const envPwd = String(process.env.KAVACHPING_SEED_PASSWORD || '').trim()
+  if (envPwd.length >= 8) return envPwd
+  return crypto.randomBytes(16).toString('base64url')
+}
+
+function removeBlockedDefaultAccounts(db) {
+  db.prepare("DELETE FROM fire_departments WHERE LOWER(login_id) IN ('admin', 'root', 'administrator')").run()
+  db.prepare("DELETE FROM houses_citizens WHERE LOWER(house_id) IN ('admin', 'root') OR LOWER(node_id) IN ('admin', 'root')").run()
+}
 
 export function getDb() {
   if (dbInstance) return dbInstance
@@ -24,7 +37,9 @@ export function getDb() {
 
   initTables(dbInstance)
   migrateColumns(dbInstance)
+  removeBlockedDefaultAccounts(dbInstance)
   seedInitialData(dbInstance)
+  syncMangalorePandeshwarCoords(dbInstance)
   encryptExistingPii(dbInstance)
 
   return dbInstance
@@ -151,6 +166,35 @@ function migrateColumns(db) {
   }
 }
 
+function syncMangalorePandeshwarCoords(db) {
+  db.prepare(`
+    UPDATE fire_departments
+    SET dept_name = ?, coverage_zone = ?
+    WHERE dept_id = 'FD-SEC-04'
+  `).run(
+    'Pandeshwar Fire Station (Near Forum Fiza Mall)',
+    'Sector 04 - Pandeshwar & Mangalore Central',
+  )
+
+  const coordsMap = [
+    ['KP-HOUSE-101', 'House #14 — Pandeshwar Temple Rd', '12.8608° N, 74.8404° E', 280.0],
+    ['KP-HOUSE-102', 'House #16 — Rosary Church Rd, Pandeshwar', '12.8582° N, 74.8415° E', 350.0],
+    ['KP-HOUSE-103', 'House #08 — Attavar / Cantonment Rd', '12.8615° N, 74.8432° E', 580.0],
+    ['KP-HOUSE-104', 'House #22 — Bolar / Hoige Bazar Rd', '12.8558° N, 74.8364° E', 425.0],
+    ['KP-HOUSE-105', 'House #31 — Railway Station Rd, Hampankatta', '12.8626° N, 74.8396° E', 410.0],
+    ['KP-HOUSE-106', 'Gov School Relief Shelter — Pandeshwar', '12.8569° N, 74.8428° E', 535.0],
+  ]
+
+  const upd = db.prepare(`
+    UPDATE houses_citizens
+    SET address_landmark = ?, gps_coords = ?, distance_m = ?
+    WHERE house_id = ? AND (gps_coords LIKE '12.87%' OR gps_coords LIKE '12.86%')
+  `)
+  for (const [hid, addr, gps, dist] of coordsMap) {
+    upd.run(addr, gps, dist, hid)
+  }
+}
+
 function encryptExistingPii(db) {
   const rows = db.prepare('SELECT house_id, phone_number, phone_hash, personal_reminder_phone FROM houses_citizens').all()
   const upd = db.prepare(`
@@ -175,6 +219,7 @@ function encryptExistingPii(db) {
 function seedInitialData(db) {
   const countDepts = db.prepare('SELECT COUNT(*) as count FROM fire_departments').get().count
   const now = new Date().toISOString()
+  const seedPassword = getInitialSeedPassword()
 
   if (countDepts === 0) {
     const insertDept = db.prepare(`
@@ -187,7 +232,7 @@ function seedInitialData(db) {
       'Sector 04 — Mangaluru Fire & Rescue',
       'Sector 04 - Hillside & Coastal Ward',
       'FIRE-04',
-      hashPassword('KavachFire#04'),
+      hashPassword(seedPassword),
       '+91 824 2220101 / 101',
       now,
     )
@@ -197,7 +242,7 @@ function seedInitialData(db) {
       'Bantwal / Panemangaluru Fire & Rescue Station',
       'Sector 07 - River Basin & Valley Ward',
       'FIRE-07',
-      hashPassword('KavachFire#07'),
+      hashPassword(seedPassword),
       '+91 825 5231101 / 101',
       now,
     )
@@ -207,7 +252,7 @@ function seedInitialData(db) {
       'Kadri Central Command & Rescue HQ',
       'Sector 01 - Urban Center & Port Line',
       'FIRE-01',
-      hashPassword('KavachFire#01'),
+      hashPassword(seedPassword),
       '+91 824 2420101 / 101',
       now,
     )
@@ -237,49 +282,49 @@ function seedInitialData(db) {
     const seededHouses = [
       [
         'KP-HOUSE-101', 'NODE-01', 'Lakshmi Hegde (House #14)', '+91 98451 23414',
-        'House #14 — Hillside Lane', 'FD-SEC-04', 'Citizen#101',
+        'House #14 — Hillside Lane', 'FD-SEC-04', seedPassword,
         'Elderly couple · Ground floor slope-facing wall',
         'Load-bearing masonry · tiled roof · 1998 build', 2, -42, 12.0, -38.0,
         '12.8721° N, 74.8483° E', defaultTelemetry(118, 2.1, 87),
       ],
       [
         'KP-HOUSE-102', 'NODE-02', 'Sujatha Rao (House #16)', '+91 98452 87622',
-        'House #16 — Hillside Lane', 'FD-SEC-04', 'Citizen#102',
+        'House #16 — Hillside Lane', 'FD-SEC-04', seedPassword,
         '4 residents · adjacent to hillside turn',
         'RCC frame · 2016 construction', 4, -56, 48.0, 74.0,
         '12.8694° N, 74.8512° E', defaultTelemetry(96, 1.4, 92),
       ],
       [
         'KP-HOUSE-103', 'NODE-03', 'Abdul & Fatima Rahiman (House #08)', '+91 98453 54333',
-        'House #08 — Temple Road', 'FD-SEC-04', 'Citizen#103',
+        'House #08 — Temple Road', 'FD-SEC-04', seedPassword,
         'Family of 5 · LPG cylinder stored under stair',
         'Laterite masonry · tiled roof', 5, -64, 95.0, 158.0,
         '12.8667° N, 74.8541° E', defaultTelemetry(142, 1.8, 64),
       ],
       [
         'KP-HOUSE-104', 'NODE-04', 'Raghavendra Bhat (House #22)', '+91 98454 99104',
-        'House #22 — River View Rd', 'FD-SEC-04', 'Citizen#104',
+        'House #22 — River View Rd', 'FD-SEC-04', seedPassword,
         '2 adults, 1 child · river view bend',
         'RCC ground floor · elevated plinth', 3, -71, 140.0, -132.0,
         '12.8688° N, 74.8476° E', defaultTelemetry(88, 0.8, 100),
       ],
       [
         'KP-HOUSE-105', 'NODE-05', 'Meenakshi Shetty (House #31)', '+91 98455 44510',
-        'House #31 — School Cross', 'FD-SEC-04', 'Citizen#105',
+        'House #31 — School Cross', 'FD-SEC-04', seedPassword,
         '3 residents · mesh relay repeater active',
         'Brick masonry · RCC slab', 3, -78, 210.0, 192.0,
         '12.8641° N, 74.8563° E', defaultTelemetry(104, 2.6, 71),
       ],
       [
         'KP-HOUSE-106', 'NODE-06', 'Venkatesh Rao (Relief Shelter)', '+91 98456 77880',
-        'Gov School Relief Shelter — Ward 04', 'FD-SEC-04', 'Citizen#106',
+        'Gov School Relief Shelter — Ward 04', 'FD-SEC-04', seedPassword,
         'Primary relief shelter · 42 capacity · backup generator',
         'RCC hall · wide-span roof · wheelchair accessible', 6, -74, 180.0, 28.0,
         '12.8709° N, 74.8438° E', defaultTelemetry(92, 0.9, 98),
       ],
       [
         'KP-HOUSE-201', 'NODE-07', 'Chandrashekhar Gowda', '+91 98455 11205',
-        'House #22, Netravati River Bank, Panemangaluru', 'FD-SEC-07', 'Citizen#201',
+        'House #22, Netravati River Bank, Panemangaluru', 'FD-SEC-07', seedPassword,
         'Flood-prone riverbank · ground floor',
         'Laterite brick · tiled roof', 4, -68, 145.0, 45.0,
         '12.8790° N, 75.0210° E', defaultTelemetry(110, 1.5, 85),

@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import { join } from 'node:path'
 import { decryptPII, extractTenDigitIndian, maskPhone, normalizePhone } from './security.js'
 
-const ENV_PATH = join(process.cwd(), '.env')
+const ENV_PATH = join(process.env.VERCEL ? '/tmp' : process.cwd(), '.env')
 
 function parseEnvFile() {
   const map = {}

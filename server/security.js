@@ -9,7 +9,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { join } from 'node:path'
 
-const KEY_FILE = join(process.cwd(), 'kavachping.key')
+const KEY_FILE = join(process.env.VERCEL ? '/tmp' : process.cwd(), 'kavachping.key')
 
 function loadOrCreateMasterKey() {
   if (process.env.KAVACHPING_SECRET && process.env.KAVACHPING_SECRET.length >= 32) {

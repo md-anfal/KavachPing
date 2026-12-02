@@ -1,8 +1,10 @@
 export const SECTOR = {
   code: 'SECTOR 04',
-  name: 'MANGALURU / KAIRANGALA ZONE',
+  name: 'PANDESHWAR / MANGALURU ZONE',
   district: 'Dakshina Kannada, Karnataka',
-  station: 'Kairangala Fire & Rescue Station',
+  station: 'Pandeshwar Fire Station (Near Forum Fiza Mall)',
+  stationCoords: { lat: 12.8591, lng: 74.8384 },
+  mallCoords: { lat: 12.8577, lng: 74.8383, name: 'Forum Fiza Mall (Nexus Mall)' },
   gateway: 'ws://192.168.4.1/ws',
   apSsid: 'KavachPing_Alert',
   pilot: 'VTU Societal Impact Pilot · Phase 1',

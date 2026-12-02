@@ -92,6 +92,7 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
 
   const handleTestAll = async () => {
     setBusy(true)
+    setError('')
     try {
       const res = await api.testRecipients()
       await loadData()
@@ -102,12 +103,22 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
           'PHONE NOTIFIED',
         )
       } else {
+        const failedDetail = res.dispatches?.find((d) => d.delivery_status === 'EXTERNAL_FAILED_LOGGED_LOCAL')?.detail
         setShowGatewaySetup(true)
-        onNotify?.(
-          'Logged in local offline queue only (no live SMS/Push gateway configured yet). Add ntfy topic or Fast2SMS key below.',
-          'warn',
-          'OFFLINE QUEUE ONLY',
-        )
+        if (failedDetail) {
+          setError(`Gateway rejected SMS: ${failedDetail} (Tip: use free ntfy.sh push in Step 1 above for instant alerts without recharge.)`)
+          onNotify?.(
+            `Gateway rejected delivery: ${failedDetail}`,
+            'warn',
+            'GATEWAY REJECTED',
+          )
+        } else {
+          onNotify?.(
+            'Logged in local offline queue only (no live SMS/Push gateway configured yet). Add ntfy topic or Fast2SMS key below.',
+            'warn',
+            'OFFLINE QUEUE ONLY',
+          )
+        }
       }
     } catch (err) {
       setError(err.message)
@@ -309,14 +320,17 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
       {logs.length > 0 && (
         <div className="space-y-1 pt-1">
           {logs.map((l) => (
-            <div key={l.dispatch_id} className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-light-on-surface-variant bg-light-surface-container-low px-2.5 py-1.5 rounded-lg">
-              <span className="inline-flex items-center gap-1 truncate">
-                <CheckCircle2 className={`w-3 h-3 shrink-0 ${l.delivery_status === 'DELIVERED_EXTERNAL' ? 'text-safe-emerald' : 'text-caution-amber'}`} />
-                {l.recipient_masked} · {l.provider}
-              </span>
-              <span className={`shrink-0 text-[9.5px] font-semibold ${l.delivery_status === 'DELIVERED_EXTERNAL' ? 'text-on-safe-tint' : 'text-on-caution-tint'}`}>
-                {l.delivery_status}
-              </span>
+            <div key={l.dispatch_id} className="flex flex-col gap-0.5 text-[10.5px] font-mono text-light-on-surface-variant bg-light-surface-container-low px-2.5 py-1.5 rounded-lg">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 font-semibold text-light-on-surface">
+                  <CheckCircle2 className={`w-3 h-3 shrink-0 ${l.delivery_status === 'DELIVERED_EXTERNAL' ? 'text-safe-emerald' : 'text-caution-amber'}`} />
+                  {l.recipient_masked}
+                </span>
+                <span className={`shrink-0 text-[9.5px] font-semibold ${l.delivery_status === 'DELIVERED_EXTERNAL' ? 'text-on-safe-tint' : 'text-on-caution-tint'}`}>
+                  {l.delivery_status}
+                </span>
+              </div>
+              <span className="text-[10px] opacity-85 break-words">{l.provider}</span>
             </div>
           ))}
         </div>

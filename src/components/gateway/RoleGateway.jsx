@@ -46,8 +46,8 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
   ])
 
   const [citizenLogin, setCitizenLogin] = useState({
-    identifier: 'NODE-01',
-    password: 'Citizen#101',
+    identifier: '',
+    password: '',
   })
 
   const [citizenReg, setCitizenReg] = useState({
@@ -61,8 +61,8 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
   })
 
   const [officerLogin, setOfficerLogin] = useState({
-    loginId: 'FIRE-04',
-    password: 'KavachFire#04',
+    loginId: '',
+    password: '',
   })
 
   useEffect(() => {
@@ -269,24 +269,6 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                         required
                       />
                     </label>
-
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-light-on-surface-variant">
-                      <span className="font-semibold">{t('gateway.demoQuick')}</span>
-                      <button
-                        type="button"
-                        onClick={() => setCitizenLogin({ identifier: 'NODE-01', password: 'Citizen#101' })}
-                        className="px-2.5 py-1 rounded-full border border-light-outline-variant bg-light-surface-container-low hover:border-light-primary text-light-on-surface font-mono text-[11px]"
-                      >
-                        NODE-01 · House #14
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCitizenLogin({ identifier: 'NODE-03', password: 'Citizen#103' })}
-                        className="px-2.5 py-1 rounded-full border border-light-outline-variant bg-light-surface-container-low hover:border-light-primary text-light-on-surface font-mono text-[11px]"
-                      >
-                        NODE-03 · House #08
-                      </button>
-                    </div>
                   </div>
                 ) : (
                   <div className="flex flex-col gap-3">
@@ -448,24 +430,6 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       />
                     </div>
                   </label>
-
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-light-on-surface-variant">
-                    <span className="font-semibold">{t('gateway.demoQuick')}</span>
-                    <button
-                      type="button"
-                      onClick={() => setOfficerLogin({ loginId: 'FIRE-04', password: 'KavachFire#04' })}
-                      className="px-2.5 py-1 rounded-full border border-light-outline-variant bg-light-surface-container-low hover:border-light-primary text-light-on-surface font-mono text-[11px]"
-                    >
-                      FIRE-04 · Sector 04
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOfficerLogin({ loginId: 'FIRE-07', password: 'KavachFire#07' })}
-                      className="px-2.5 py-1 rounded-full border border-light-outline-variant bg-light-surface-container-low hover:border-light-primary text-light-on-surface font-mono text-[11px]"
-                    >
-                      FIRE-07 · Sector 07
-                    </button>
-                  </div>
 
                   <p className="text-xs text-light-on-surface-variant flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-light-primary shrink-0" aria-hidden="true" />

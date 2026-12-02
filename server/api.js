@@ -18,13 +18,25 @@ import { addSseClient, broadcastSse } from './stream.js'
 function sendJson(res, status, data) {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json')
-  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
+  res.setHeader('Referrer-Policy', 'no-referrer')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-ESP32-Key')
   res.end(JSON.stringify(data))
 }
 
 function readBody(req) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return Promise.resolve(req.body)
+  }
+  if (typeof req.body === 'string') {
+    try {
+      return Promise.resolve(req.body ? JSON.parse(req.body) : {})
+    } catch {
+      return Promise.resolve({})
+    }
+  }
   return new Promise((resolve) => {
     let body = ''
     req.on('data', (chunk) => {
@@ -153,6 +165,50 @@ async function notifyLocalityPhones(db, { deptId, nodeId, eventType, title, mess
   return dispatches
 }
 
+const LOGIN_WINDOW_MS = 5 * 60 * 1000
+const MAX_LOGIN_FAILURES = 5
+const loginFailures = new Map()
+const BLOCKED_WEAK_PASSWORDS = new Set(['admin', 'admin0123', 'password', '12345678', '123456', 'root', 'qwerty'])
+
+function getRateKey(req, id) {
+  const ip = req.socket?.remoteAddress || 'local'
+  return `${ip}:${String(id || '').trim().toLowerCase()}`
+}
+
+function checkLoginRateLimit(key) {
+  const entry = loginFailures.get(key)
+  if (!entry) return { blocked: false, retryAfterSec: 0 }
+  if (Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.delete(key)
+    return { blocked: false, retryAfterSec: 0 }
+  }
+  if (entry.count >= MAX_LOGIN_FAILURES) {
+    const retryAfterSec = Math.max(1, Math.ceil((LOGIN_WINDOW_MS - (Date.now() - entry.firstAt)) / 1000))
+    return { blocked: true, retryAfterSec }
+  }
+  return { blocked: false, retryAfterSec: 0 }
+}
+
+function recordLoginFailure(key) {
+  const now = Date.now()
+  const entry = loginFailures.get(key)
+  if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(key, { count: 1, firstAt: now })
+  } else {
+    entry.count += 1
+  }
+}
+
+function clearLoginFailures(key) {
+  loginFailures.delete(key)
+}
+
+function isWeakPassword(password) {
+  const clean = String(password || '').trim()
+  if (clean.length < 8) return true
+  return BLOCKED_WEAK_PASSWORDS.has(clean.toLowerCase())
+}
+
 export async function handleApiRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
   const pathname = url.pathname
@@ -180,7 +236,10 @@ export async function handleApiRequest(req, res) {
 
     // 2. Real-Time SSE Stream
     if (pathname === '/api/stream' && method === 'GET') {
-      const deptId = url.searchParams.get('dept_id') || auth?.dept_id || null
+      if (!auth) {
+        return sendJson(res, 401, { error: 'Authentication required to open real-time telemetry stream.' })
+      }
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id || url.searchParams.get('dept_id') || null
       addSseClient(req, res, { deptId })
       return
     }
@@ -195,8 +254,11 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, { depts })
     }
 
-    // 4. Public Gateway Node Directory (Non-PII: only node_id, ward/landmark label, status)
+    // 4. Gateway Node Directory (Authenticated only — prevents unauthenticated household enumeration)
     if (pathname === '/api/nodes/directory' && method === 'GET') {
+      if (!auth) {
+        return sendJson(res, 401, { error: 'Authentication required.' })
+      }
       const rows = db.prepare(`
         SELECT house_id, node_id, address_landmark, assigned_fire_dept_id, sensor_status
         FROM houses_citizens
@@ -212,13 +274,27 @@ export async function handleApiRequest(req, res) {
         return sendJson(res, 400, { error: 'Please provide both Officer / Badge ID and Password.' })
       }
 
-      const dept = db.prepare('SELECT * FROM fire_departments WHERE login_id = ?').get(login_id.trim().toUpperCase())
+      const normalizedId = login_id.trim().toUpperCase()
+      const rateKey = getRateKey(req, normalizedId)
+      const limit = checkLoginRateLimit(rateKey)
+      if (limit.blocked) {
+        return sendJson(res, 429, {
+          error: `Too many failed login attempts. Try again in ${limit.retryAfterSec}s.`,
+          code: 'RATE_LIMITED',
+        })
+      }
+
+      const dept = db.prepare('SELECT * FROM fire_departments WHERE login_id = ?').get(normalizedId)
       if (!dept || !verifyPassword(password, dept.password_hash)) {
+        recordLoginFailure(rateKey)
+        addAuditLog(db, 'LOGIN_FAILED', normalizedId || 'UNKNOWN', 'officer', 'Invalid Fire Safety Department login attempt')
         return sendJson(res, 401, {
           error: 'Unauthorized: Check your verified Fire Safety Department Login ID and Password.',
           code: 'UNAUTHORIZED_STATION',
         })
       }
+
+      clearLoginFailures(rateKey)
 
       if (isLegacyHash(dept.password_hash)) {
         db.prepare('UPDATE fire_departments SET password_hash = ? WHERE dept_id = ?').run(hashPassword(password), dept.dept_id)
@@ -257,6 +333,12 @@ export async function handleApiRequest(req, res) {
 
       if (!head_of_household || !phone_number || !address_landmark || !assigned_fire_dept_id || !password) {
         return sendJson(res, 400, { error: 'Please fill in Name, Phone Number, Address, Fire Station, and Password.' })
+      }
+      if (isWeakPassword(password)) {
+        return sendJson(res, 400, { error: 'Choose a stronger password (minimum 8 characters, no default passwords like admin0123).' })
+      }
+      if (house_id && ['admin', 'root', 'administrator'].includes(house_id.trim().toLowerCase())) {
+        return sendJson(res, 400, { error: 'That House ID is reserved and cannot be used.' })
       }
 
       const dept = db.prepare('SELECT * FROM fire_departments WHERE dept_id = ?').get(assigned_fire_dept_id)
@@ -346,6 +428,15 @@ export async function handleApiRequest(req, res) {
       }
 
       const idClean = identifier.trim()
+      const rateKey = getRateKey(req, idClean)
+      const limit = checkLoginRateLimit(rateKey)
+      if (limit.blocked) {
+        return sendJson(res, 429, {
+          error: `Too many failed login attempts. Try again in ${limit.retryAfterSec}s.`,
+          code: 'RATE_LIMITED',
+        })
+      }
+
       const phoneLookupHash = blindIndex(idClean)
       const house = db.prepare(`
         SELECT * FROM houses_citizens
@@ -353,8 +444,12 @@ export async function handleApiRequest(req, res) {
       `).get(idClean, idClean.toUpperCase(), phoneLookupHash)
 
       if (!house || !verifyPassword(password, house.password_hash)) {
+        recordLoginFailure(rateKey)
+        addAuditLog(db, 'LOGIN_FAILED', idClean || 'UNKNOWN', 'citizen', 'Invalid citizen login attempt')
         return sendJson(res, 401, { error: 'Invalid House/Node ID, Phone Number, or Password.' })
       }
+
+      clearLoginFailures(rateKey)
 
       if (isLegacyHash(house.password_hash)) {
         db.prepare('UPDATE houses_citizens SET password_hash = ? WHERE house_id = ?').run(hashPassword(password), house.house_id)
@@ -841,8 +936,11 @@ export async function handleApiRequest(req, res) {
 
     // 16. Alerts List
     if (pathname === '/api/alerts' && method === 'GET') {
-      const deptId = url.searchParams.get('dept_id') || auth?.dept_id || auth?.assigned_fire_dept_id
-      const houseId = url.searchParams.get('house_id') || auth?.house_id
+      if (!auth) {
+        return sendJson(res, 401, { error: 'Authentication required to view sector alerts.' })
+      }
+      const deptId = auth.dept_id || auth.assigned_fire_dept_id || url.searchParams.get('dept_id')
+      const houseId = auth.role === 'citizen' ? auth.house_id : url.searchParams.get('house_id')
 
       let query = 'SELECT * FROM phone_reminders_and_alerts WHERE 1=1'
       const params = []
@@ -1031,13 +1129,13 @@ export async function handleApiRequest(req, res) {
         })
       }
 
-      if (table === 'all' || table === 'notification_dispatch_log') {
+      if (auth.role === 'officer' && (table === 'all' || table === 'notification_dispatch_log')) {
         result.notification_dispatch_log = db.prepare(
           'SELECT * FROM notification_dispatch_log WHERE dept_id = ? ORDER BY created_at DESC LIMIT 30'
         ).all(scopedDept)
       }
 
-      if (table === 'all' || table === 'audit_logs') {
+      if (auth.role === 'officer' && (table === 'all' || table === 'audit_logs')) {
         result.audit_logs = db.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 50').all()
       }
 
