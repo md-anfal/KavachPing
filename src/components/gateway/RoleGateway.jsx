@@ -250,6 +250,7 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       <span className="text-xs font-semibold text-light-on-surface">{t('gateway.identifier')}</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={citizenLogin.identifier}
                         onChange={(e) => setCitizenLogin({ ...citizenLogin, identifier: e.target.value })}
                         placeholder={t('gateway.identifierPlaceholder')}
@@ -262,6 +263,7 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       <span className="text-xs font-semibold text-light-on-surface">{t('gateway.password')}</span>
                       <input
                         type="password"
+                        autoComplete="new-password"
                         value={citizenLogin.password}
                         onChange={(e) => setCitizenLogin({ ...citizenLogin, password: e.target.value })}
                         placeholder={t('gateway.passwordPlaceholder')}
@@ -407,6 +409,7 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       <BadgeCheck className="w-[18px] h-[18px] text-light-outline absolute left-3.5 pointer-events-none" aria-hidden="true" />
                       <input
                         type="text"
+                        autoComplete="off"
                         value={officerLogin.loginId}
                         onChange={(e) => setOfficerLogin({ ...officerLogin, loginId: e.target.value })}
                         placeholder={t('gateway.officerIdPlaceholder')}
@@ -422,6 +425,7 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       <Lock className="w-[18px] h-[18px] text-light-outline absolute left-3.5 pointer-events-none" aria-hidden="true" />
                       <input
                         type="password"
+                        autoComplete="new-password"
                         value={officerLogin.password}
                         onChange={(e) => setOfficerLogin({ ...officerLogin, password: e.target.value })}
                         placeholder={t('gateway.stationPasswordPlaceholder')}

@@ -194,7 +194,7 @@ export default function LocalityPhonesCard({ deptId, onNotify }) {
               type="text"
               value={ntfyTopic}
               onChange={(e) => setNtfyTopic(e.target.value)}
-              placeholder="e.g. kavachping-anfal-7338656151"
+              placeholder="e.g. kavachping-sector-alerts"
               className="mt-1 w-full min-h-[36px] px-3 rounded-lg border border-light-outline-variant bg-white font-mono text-xs"
             />
           </label>

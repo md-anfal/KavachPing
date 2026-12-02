@@ -435,7 +435,7 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
               type="tel"
               value={reminderPhone}
               onChange={(e) => setReminderPhone(e.target.value)}
-              placeholder="+91 7338656151"
+              placeholder="+91 XXXXXXXXXX"
               className="min-h-[42px] px-3 rounded-xl border border-light-outline-variant bg-light-surface-container-lowest text-sm"
             />
             <button
