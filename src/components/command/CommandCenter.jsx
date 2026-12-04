@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Info, Send, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Info, Send, Trash2, X } from 'lucide-react'
 import MissionHeader from './MissionHeader'
 import NodeRail from './NodeRail'
 import RadarPanel from './RadarPanel'
@@ -9,6 +9,7 @@ import BroadcastCard from './BroadcastCard'
 import NavigationMapView from './NavigationMapView'
 import LocalityPhonesCard from './LocalityPhonesCard'
 import Esp32GuideModal from './Esp32GuideModal'
+import HouseManageModal from './HouseManageModal'
 import CitizenPortal from '../CitizenPortal'
 import StoredRecordsModal from '../StoredRecordsModal'
 import { Modal } from '../ui'
@@ -95,6 +96,9 @@ export default function CommandCenter({
   const [toast, setToast] = useState(null)
   const [pendingBroadcastTargets, setPendingBroadcastTargets] = useState('ALL_COVERED_HOUSES')
   const [phoneRefreshKey, setPhoneRefreshKey] = useState(0)
+  const [editingHouse, setEditingHouse] = useState(null)
+  const [deletingHouse, setDeletingHouse] = useState(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
 
   const notify = useCallback((message, tone = 'info', title = 'STATION ALERT') => {
     setToast({ id: Date.now(), message, tone, title })
@@ -103,11 +107,11 @@ export default function CommandCenter({
   const loadDeptHouses = useCallback(async () => {
     try {
       const res = await api.getHouses({ dept_id: deptId })
-      if (res?.houses?.length > 0) {
+      if (Array.isArray(res?.houses)) {
         const mapped = res.houses.map(mapHouseToNode)
         setNodes(mapped)
-        if (!mapped.some((m) => m.id === selectedId)) {
-          setSelectedId(mapped[0]?.id || 'NODE-01')
+        if (mapped.length > 0 && !mapped.some((m) => m.id === selectedId)) {
+          setSelectedId(mapped[0].id)
         }
       }
     } catch {
@@ -120,6 +124,24 @@ export default function CommandCenter({
     const unsub = subscribeStream(deptId, {
       esp32_telemetry: () => loadDeptHouses(),
       house_status: () => loadDeptHouses(),
+      house_registered: (evt) => {
+        playAcknowledge()
+        notify(
+          `New home registered in ${deptId}: ${evt.node_id} · ${evt.head_of_household} (~${evt.distance_m}m)`,
+          'safe',
+          'NEW CITIZEN HOUSEHOLD',
+        )
+        loadDeptHouses()
+        setPhoneRefreshKey((k) => k + 1)
+      },
+      house_updated: () => {
+        loadDeptHouses()
+        setPhoneRefreshKey((k) => k + 1)
+      },
+      house_deleted: () => {
+        loadDeptHouses()
+        setPhoneRefreshKey((k) => k + 1)
+      },
       landslide_alert: (evt) => {
         playAlarm('collapse')
         notify(
@@ -312,6 +334,23 @@ export default function CommandCenter({
     }
   }
 
+  const executeDeleteHouse = async () => {
+    if (!deletingHouse) return
+    setDeleteBusy(true)
+    try {
+      const targetId = deletingHouse.house_id || deletingHouse.id
+      const res = await api.deleteHouse(targetId)
+      notify(`Deleted ${res.node_id || deletingHouse.id} (${deletingHouse.head_of_household || deletingHouse.name}) from ${deptId}.`, 'warn', 'HOUSE DELETED')
+      setDeletingHouse(null)
+      await loadDeptHouses()
+      setPhoneRefreshKey((k) => k + 1)
+    } catch (err) {
+      notify(err.message, 'critical', 'DELETE ERROR')
+    } finally {
+      setDeleteBusy(false)
+    }
+  }
+
   const ToastStyle = toast ? TOAST_STYLE[toast.tone] ?? TOAST_STYLE.info : null
 
   return (
@@ -332,6 +371,7 @@ export default function CommandCenter({
 
       {subView === 'map' ? (
         <NavigationMapView
+          deptId={deptId}
           nodes={nodes}
           selectedId={selectedId}
           onSelect={setSelectedId}
@@ -346,6 +386,8 @@ export default function CommandCenter({
               selectedId={selectedId}
               onSelect={setSelectedId}
               rssiFor={rssiFor}
+              onEditHouse={setEditingHouse}
+              onDeleteHouse={setDeletingHouse}
             />
           </div>
 
@@ -368,7 +410,12 @@ export default function CommandCenter({
 
           {/* RIGHT (4 cols): Dispatch, Broadcast & Real Locality Phone Recipients */}
           <div className="lg:col-span-4 min-w-0 space-y-4">
-            <DispatchCard node={selectedNode} onDispatch={handleDispatch} />
+            <DispatchCard
+              node={selectedNode}
+              onDispatch={handleDispatch}
+              onEdit={setEditingHouse}
+              onDelete={setDeletingHouse}
+            />
 
             <BroadcastCard
               nodes={nodes}
@@ -462,6 +509,55 @@ export default function CommandCenter({
         deptId={deptId}
         role="officer"
       />
+
+      {/* Officer Edit House Modal */}
+      <HouseManageModal
+        open={Boolean(editingHouse)}
+        house={editingHouse}
+        deptId={deptId}
+        onClose={() => setEditingHouse(null)}
+        onSaved={(updated) => {
+          notify(`Updated ${updated?.node_id || editingHouse?.id} details in ${deptId}.`, 'safe', 'HOUSE UPDATED')
+          loadDeptHouses()
+          setPhoneRefreshKey((k) => k + 1)
+        }}
+      />
+
+      {/* Officer Confirm Delete House Modal */}
+      <Modal
+        open={Boolean(deletingHouse)}
+        onClose={() => !deleteBusy && setDeletingHouse(null)}
+        eyebrow={`CONFIRM DELETION · ${deptId}`}
+        title={`Delete ${deletingHouse?.id || ''} (${deletingHouse?.house_id || ''})?`}
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={deleteBusy}
+              onClick={() => setDeletingHouse(null)}
+              className="btn btn-ghost"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deleteBusy}
+              onClick={executeDeleteHouse}
+              className="btn btn-critical"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> {deleteBusy ? 'Deleting...' : 'Delete House'}
+            </button>
+          </div>
+        }
+      >
+        {deletingHouse && (
+          <div className="space-y-2 text-xs text-light-on-surface-variant">
+            <p>
+              This permanently removes <strong>{deletingHouse.head_of_household || deletingHouse.name}</strong> ({deletingHouse.address_landmark}) from sector <strong>{deptId}</strong> and unlinks their emergency phone recipient.
+            </p>
+          </div>
+        )}
+      </Modal>
 
       {/* Toast */}
       {toast && (

@@ -14,6 +14,13 @@ import {
 } from './security.js'
 import { dispatchPhoneAlert, getProviderStatus, saveProviderConfig } from './notifier.js'
 import { addSseClient, broadcastSse } from './stream.js'
+import {
+  computeDistanceAndAngle,
+  extractSectorCode,
+  formatGpsString,
+  getStationForDept,
+  isValidCoords,
+} from '../shared/geo.js'
 
 function sendJson(res, status, data) {
   res.statusCode = status
@@ -209,6 +216,32 @@ function isWeakPassword(password) {
   return BLOCKED_WEAK_PASSWORDS.has(clean.toLowerCase())
 }
 
+function generateSectorIds(db, deptId) {
+  const sectorCode = extractSectorCode(deptId)
+  const prefix = `NODE-${sectorCode}`
+  const rows = db.prepare(`SELECT node_id FROM houses_citizens WHERE assigned_fire_dept_id = ? OR node_id LIKE ?`).all(deptId, `${prefix}%`)
+  let maxSeq = 0
+  const re = new RegExp(`^NODE-${sectorCode}(\\d+)$`, 'i')
+  for (const r of rows) {
+    const m = String(r.node_id || '').match(re)
+    if (m) {
+      const n = parseInt(m[1], 10)
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n
+    }
+  }
+  let seq = maxSeq + 1
+  const existsStmt = db.prepare('SELECT 1 FROM houses_citizens WHERE node_id = ? OR house_id = ?')
+  while (true) {
+    const suffix = String(seq).padStart(2, '0')
+    const nodeId = `NODE-${sectorCode}${suffix}`
+    const houseId = `KP-HOUSE-${sectorCode}${suffix}`
+    if (!existsStmt.get(nodeId, houseId)) {
+      return { nodeId, houseId }
+    }
+    seq += 1
+  }
+}
+
 export async function handleApiRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
   const pathname = url.pathname
@@ -316,11 +349,16 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, { ok: true, token, session })
     }
 
-    // 6. Citizen / House Registration (AES-256-GCM PII Encryption + scrypt password)
+    // 6. Citizen / House Registration (AES-256-GCM PII Encryption + scrypt password + private map coordinates)
     if (pathname === '/api/auth/citizen/register' && method === 'POST') {
+      const regRateKey = getRateKey(req, '__register__')
+      const regLimit = checkLoginRateLimit(regRateKey)
+      if (regLimit.blocked) {
+        return sendJson(res, 429, { error: `Too many registration attempts. Try again in ${regLimit.retryAfterSec}s.` })
+      }
+
       const body = await readBody(req)
       const {
-        house_id,
         head_of_household,
         phone_number,
         address_landmark,
@@ -329,6 +367,8 @@ export async function handleApiRequest(req, res) {
         vulnerability_notes,
         structure_type,
         occupants_count,
+        lat,
+        lng,
       } = body
 
       if (!head_of_household || !phone_number || !address_landmark || !assigned_fire_dept_id || !password) {
@@ -337,8 +377,8 @@ export async function handleApiRequest(req, res) {
       if (isWeakPassword(password)) {
         return sendJson(res, 400, { error: 'Choose a stronger password (minimum 8 characters, no default passwords like admin0123).' })
       }
-      if (house_id && ['admin', 'root', 'administrator'].includes(house_id.trim().toLowerCase())) {
-        return sendJson(res, 400, { error: 'That House ID is reserved and cannot be used.' })
+      if (!isValidCoords(lat, lng)) {
+        return sendJson(res, 400, { error: 'Please pin your house location on the map so the Fire Safety Department can locate your home.' })
       }
 
       const dept = db.prepare('SELECT * FROM fire_departments WHERE dept_id = ?').get(assigned_fire_dept_id)
@@ -347,18 +387,27 @@ export async function handleApiRequest(req, res) {
       }
 
       const normPhone = normalizePhone(phone_number)
-      if (!normPhone || normPhone.length < 10) {
+      if (!normPhone || normPhone.length < 10 || normPhone.length > 16) {
         return sendJson(res, 400, { error: 'Please enter a valid 10-digit mobile number.' })
       }
       const pHash = blindIndex(normPhone)
 
-      const finalHouseId = (house_id && house_id.trim()) || `KP-HOUSE-${Math.floor(100 + Math.random() * 900)}`
-      const finalNodeId = `NODE-${Math.floor(10 + Math.random() * 89)}`
-
-      const existing = db.prepare('SELECT house_id FROM houses_citizens WHERE house_id = ? OR phone_hash = ?').get(finalHouseId, pHash)
+      const existing = db.prepare('SELECT house_id FROM houses_citizens WHERE phone_hash = ?').get(pHash)
       if (existing) {
-        return sendJson(res, 409, { error: 'A household with this ID or Phone Number is already registered.' })
+        return sendJson(res, 409, { error: 'A household with this Phone Number is already registered.' })
       }
+
+      const { nodeId: finalNodeId, houseId: finalHouseId } = generateSectorIds(db, dept.dept_id)
+      const station = getStationForDept(dept.dept_id)
+      const numLat = Number(lat)
+      const numLng = Number(lng)
+      const gpsCoords = formatGpsString(numLat, numLng)
+      const { distanceM, angleDeg } = computeDistanceAndAngle(station.lat, station.lng, numLat, numLng)
+      const cleanName = String(head_of_household).trim().slice(0, 100)
+      const cleanAddr = String(address_landmark).trim().slice(0, 200)
+      const cleanNotes = vulnerability_notes ? String(vulnerability_notes).trim().slice(0, 300) : 'Standard residential household'
+      const cleanStruct = structure_type ? String(structure_type).trim().slice(0, 120) : 'Masonry residential'
+      const safeOccupants = Math.max(1, Math.min(50, Math.round(Number(occupants_count) || 2)))
 
       const now = new Date().toISOString()
       const defaultTelemetry = JSON.stringify({
@@ -379,40 +428,49 @@ export async function handleApiRequest(req, res) {
           last_updated_at, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        finalHouseId, finalNodeId, head_of_household.trim(), encPhone, pHash,
-        address_landmark.trim(), assigned_fire_dept_id, hashPassword(password),
-        vulnerability_notes ? vulnerability_notes.trim() : 'Standard residential household',
-        structure_type ? structure_type.trim() : 'Masonry residential',
-        Number(occupants_count) || 2, 'SAFE', -62,
-        Math.floor(80 + Math.random() * 150), Math.floor(-180 + Math.random() * 360),
-        '12.8715° N, 74.8492° E', defaultTelemetry, 15, encPhone, now, now,
+        finalHouseId, finalNodeId, cleanName, encPhone, pHash,
+        cleanAddr, dept.dept_id, hashPassword(password),
+        cleanNotes, cleanStruct,
+        safeOccupants, 'SAFE', -62,
+        distanceM, angleDeg,
+        gpsCoords, defaultTelemetry, 15, encPhone, now, now,
       )
 
-      // Also enroll phone into locality_recipients for emergency broadcasts
+      // Also enroll phone into locality_recipients for that specific fire sector's emergency broadcasts
       db.prepare(`
         INSERT INTO locality_recipients (
           recipient_id, dept_id, label, phone_enc, phone_masked, phone_hash, language, role_tag, active, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        `REC-${Date.now()}`, assigned_fire_dept_id, head_of_household.trim(),
+        `REC-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`, dept.dept_id, cleanName,
         encPhone, maskPhone(normPhone), pHash, 'en', 'HOUSEHOLD', 1, now,
       )
 
-      addAuditLog(db, 'REGISTRATION', finalHouseId, 'citizen', `Encrypted household registered (${finalHouseId}) under ${dept.dept_name}`)
+      recordLoginFailure(regRateKey)
+      addAuditLog(db, 'REGISTRATION', finalHouseId, 'citizen', `Encrypted household registered (${finalNodeId} / ${finalHouseId}) under ${dept.dept_name} at ${gpsCoords}`)
+      broadcastSse('house_registered', {
+        house_id: finalHouseId,
+        node_id: finalNodeId,
+        dept_id: dept.dept_id,
+        head_of_household: cleanName,
+        distance_m: distanceM,
+      }, { deptId: dept.dept_id })
 
       const session = {
         role: 'citizen',
         house_id: finalHouseId,
         node_id: finalNodeId,
-        name: head_of_household.trim(),
+        name: cleanName,
         phone_masked: maskPhone(normPhone),
-        address_landmark: address_landmark.trim(),
+        address_landmark: cleanAddr,
+        gps_coords: gpsCoords,
+        distance_m: distanceM,
         ward: dept.coverage_zone,
         assigned_fire_dept_id: dept.dept_id,
         dept_name: dept.dept_name,
         dept_contact: dept.contact_number,
         sensor_status: 'SAFE',
-        vulnerability_notes: vulnerability_notes ? vulnerability_notes.trim() : 'Standard residential household',
+        vulnerability_notes: cleanNotes,
         personal_reminder_days: 15,
         personal_reminder_phone: maskPhone(normPhone),
       }
@@ -547,6 +605,163 @@ export async function handleApiRequest(req, res) {
       }
 
       return sendJson(res, 200, { house: sanitizeHouseRow(house) })
+    }
+
+    // 9b. Officer Edit House Details & Coordinates (Strictly Officer + Own Sector Only)
+    if (
+      pathname.startsWith('/api/houses/') &&
+      !pathname.endsWith('/status') &&
+      !pathname.endsWith('/reminder-settings') &&
+      (method === 'PUT' || method === 'PATCH')
+    ) {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      if (auth.role !== 'officer') {
+        return sendJson(res, 403, { error: 'Forbidden: only Fire Safety officers can edit house records.' })
+      }
+      const houseId = decodeURIComponent(pathname.replace('/api/houses/', ''))
+      const existing = db.prepare('SELECT * FROM houses_citizens WHERE house_id = ? OR node_id = ?').get(houseId, houseId)
+      if (!existing) return sendJson(res, 404, { error: 'House not found' })
+      if (existing.assigned_fire_dept_id !== auth.dept_id) {
+        return sendJson(res, 403, { error: 'Forbidden: house outside your station coverage zone.' })
+      }
+
+      const body = await readBody(req)
+      const nextName =
+        body.head_of_household !== undefined && String(body.head_of_household).trim()
+          ? String(body.head_of_household).trim().slice(0, 100)
+          : existing.head_of_household
+      const nextAddr =
+        body.address_landmark !== undefined && String(body.address_landmark).trim()
+          ? String(body.address_landmark).trim().slice(0, 200)
+          : existing.address_landmark
+      const nextNotes =
+        body.vulnerability_notes !== undefined
+          ? String(body.vulnerability_notes || '').trim().slice(0, 300) || 'Standard residential household'
+          : existing.vulnerability_notes
+      const nextStruct =
+        body.structure_type !== undefined
+          ? String(body.structure_type || '').trim().slice(0, 120) || 'Masonry residential'
+          : existing.structure_type
+      const nextOccupants =
+        body.occupants_count !== undefined
+          ? Math.max(1, Math.min(50, Math.round(Number(body.occupants_count) || existing.occupants_count || 2)))
+          : existing.occupants_count
+
+      let nextEncPhone = existing.phone_number
+      let nextPhoneHash = existing.phone_hash
+      let nextRemPhone = existing.personal_reminder_phone
+      let phoneChanged = false
+      let normNewPhone = ''
+
+      if (body.phone_number !== undefined && String(body.phone_number).trim() !== '') {
+        normNewPhone = normalizePhone(body.phone_number)
+        if (!normNewPhone || normNewPhone.length < 10 || normNewPhone.length > 16) {
+          return sendJson(res, 400, { error: 'Please enter a valid 10-digit mobile number.' })
+        }
+        const newHash = blindIndex(normNewPhone)
+        const conflict = db.prepare('SELECT house_id FROM houses_citizens WHERE phone_hash = ? AND house_id != ?').get(newHash, existing.house_id)
+        if (conflict) {
+          return sendJson(res, 409, { error: 'Another household already uses this phone number.' })
+        }
+        nextEncPhone = encryptPII(normNewPhone)
+        nextPhoneHash = newHash
+        nextRemPhone = nextEncPhone
+        phoneChanged = true
+      }
+
+      let nextGps = existing.gps_coords
+      let nextDist = existing.distance_m
+      let nextAngle = existing.angle_deg
+      if (body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null && body.lat !== '' && body.lng !== '') {
+        if (!isValidCoords(body.lat, body.lng)) {
+          return sendJson(res, 400, { error: 'Invalid map coordinates provided.' })
+        }
+        const station = getStationForDept(existing.assigned_fire_dept_id)
+        const numLat = Number(body.lat)
+        const numLng = Number(body.lng)
+        nextGps = formatGpsString(numLat, numLng)
+        const metrics = computeDistanceAndAngle(station.lat, station.lng, numLat, numLng)
+        nextDist = metrics.distanceM
+        nextAngle = metrics.angleDeg
+      }
+
+      const now = new Date().toISOString()
+      db.prepare(`
+        UPDATE houses_citizens
+        SET head_of_household = ?, address_landmark = ?, vulnerability_notes = ?, structure_type = ?,
+            occupants_count = ?, phone_number = ?, phone_hash = ?, personal_reminder_phone = ?,
+            gps_coords = ?, distance_m = ?, angle_deg = ?, last_updated_at = ?
+        WHERE house_id = ?
+      `).run(
+        nextName, nextAddr, nextNotes, nextStruct,
+        nextOccupants, nextEncPhone, nextPhoneHash, nextRemPhone,
+        nextGps, nextDist, nextAngle, now, existing.house_id,
+      )
+
+      if (phoneChanged) {
+        const maskedNew = maskPhone(normNewPhone)
+        const existingRec = db.prepare('SELECT recipient_id FROM locality_recipients WHERE dept_id = ? AND phone_hash = ?').get(existing.assigned_fire_dept_id, existing.phone_hash)
+        if (existingRec && existingRec.recipient_id !== 'REC-PRIMARY-01') {
+          db.prepare('UPDATE locality_recipients SET label = ?, phone_enc = ?, phone_masked = ?, phone_hash = ? WHERE recipient_id = ?')
+            .run(nextName, nextEncPhone, maskedNew, nextPhoneHash, existingRec.recipient_id)
+        } else if (!db.prepare('SELECT 1 FROM locality_recipients WHERE dept_id = ? AND phone_hash = ?').get(existing.assigned_fire_dept_id, nextPhoneHash)) {
+          db.prepare(`
+            INSERT INTO locality_recipients (
+              recipient_id, dept_id, label, phone_enc, phone_masked, phone_hash, language, role_tag, active, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(`REC-${Date.now()}`, existing.assigned_fire_dept_id, nextName, nextEncPhone, maskedNew, nextPhoneHash, 'en', 'HOUSEHOLD', 1, now)
+        }
+      }
+
+      const updated = db.prepare(`
+        SELECT h.*, f.dept_name, f.coverage_zone, f.contact_number as dept_contact
+        FROM houses_citizens h
+        LEFT JOIN fire_departments f ON h.assigned_fire_dept_id = f.dept_id
+        WHERE h.house_id = ?
+      `).get(existing.house_id)
+
+      addAuditLog(db, 'HOUSE_UPDATED', auth.login_id, 'officer', `Updated house ${existing.node_id} (${existing.house_id})`)
+      broadcastSse('house_updated', { house_id: existing.house_id, node_id: existing.node_id, dept_id: existing.assigned_fire_dept_id }, { deptId: existing.assigned_fire_dept_id })
+      return sendJson(res, 200, { ok: true, house: sanitizeHouseRow(updated) })
+    }
+
+    // 9c. Officer Delete House Record (Strictly Officer + Own Sector Only)
+    if (
+      pathname.startsWith('/api/houses/') &&
+      !pathname.endsWith('/status') &&
+      !pathname.endsWith('/reminder-settings') &&
+      method === 'DELETE'
+    ) {
+      if (!auth) return sendJson(res, 401, { error: 'Authentication required.' })
+      if (auth.role !== 'officer') {
+        return sendJson(res, 403, { error: 'Forbidden: only Fire Safety officers can delete house records.' })
+      }
+      const houseId = decodeURIComponent(pathname.replace('/api/houses/', ''))
+      const existing = db.prepare('SELECT * FROM houses_citizens WHERE house_id = ? OR node_id = ?').get(houseId, houseId)
+      if (!existing) return sendJson(res, 404, { error: 'House not found' })
+      if (existing.assigned_fire_dept_id !== auth.dept_id) {
+        return sendJson(res, 403, { error: 'Forbidden: house outside your station coverage zone.' })
+      }
+
+      db.exec('BEGIN')
+      try {
+        db.prepare('DELETE FROM houses_citizens WHERE house_id = ?').run(existing.house_id)
+        if (existing.phone_hash) {
+          const stillUsed = db.prepare('SELECT 1 FROM houses_citizens WHERE assigned_fire_dept_id = ? AND phone_hash = ?').get(existing.assigned_fire_dept_id, existing.phone_hash)
+          if (!stillUsed) {
+            db.prepare("DELETE FROM locality_recipients WHERE dept_id = ? AND phone_hash = ? AND recipient_id != 'REC-PRIMARY-01'")
+              .run(existing.assigned_fire_dept_id, existing.phone_hash)
+          }
+        }
+        db.exec('COMMIT')
+      } catch (txErr) {
+        db.exec('ROLLBACK')
+        throw txErr
+      }
+
+      addAuditLog(db, 'HOUSE_DELETED', auth.login_id, 'officer', `Deleted house ${existing.node_id} (${existing.house_id})`)
+      broadcastSse('house_deleted', { house_id: existing.house_id, node_id: existing.node_id, dept_id: existing.assigned_fire_dept_id }, { deptId: existing.assigned_fire_dept_id })
+      return sendJson(res, 200, { ok: true, deleted_house_id: existing.house_id, node_id: existing.node_id })
     }
 
     // 10. Update House Sensor / Emergency Status

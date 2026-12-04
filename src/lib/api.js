@@ -79,7 +79,16 @@ export function subscribeStream(deptId, handlers = {}) {
 
   const source = new EventSource(`${API_BASE}/stream?${qs.toString()}`)
 
-  const events = ['esp32_telemetry', 'landslide_alert', 'house_status', 'phone_dispatch', 'alert_broadcast']
+  const events = [
+    'esp32_telemetry',
+    'landslide_alert',
+    'house_status',
+    'house_registered',
+    'house_updated',
+    'house_deleted',
+    'phone_dispatch',
+    'alert_broadcast',
+  ]
   for (const name of events) {
     source.addEventListener(name, (ev) => {
       try {
@@ -137,6 +146,17 @@ export const api = {
   },
 
   getHouse: (id) => request(`/houses/${encodeURIComponent(id)}`),
+
+  updateHouse: (id, data) =>
+    request(`/houses/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  deleteHouse: (id) =>
+    request(`/houses/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   updateHouseStatus: (id, data) =>
     request(`/houses/${encodeURIComponent(id)}/status`, {

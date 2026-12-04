@@ -5,19 +5,7 @@ import { ArrowRight, CornerDownRight, Crosshair, Layers, MapPin, Navigation, Rad
 import { SECTOR } from '../../lib/data'
 import { useT } from '../../lib/settings'
 import { ensureAudio, playAcknowledge } from '../../lib/audio'
-
-const FIRE_STATION = {
-  lat: SECTOR.stationCoords?.lat ?? 12.8591,
-  lng: SECTOR.stationCoords?.lng ?? 74.8384,
-  name: 'Fire Station · Pandeshwar',
-  sub: 'Near Forum Fiza Mall (Nexus Mall), Mangaluru',
-}
-
-const NEARBY_MALL = {
-  lat: SECTOR.mallCoords?.lat ?? 12.8577,
-  lng: SECTOR.mallCoords?.lng ?? 74.8383,
-  name: 'Forum Fiza Mall (Nexus Mall)',
-}
+import { getStationForDept, parseGpsString as parseGeoGps } from '../../../shared/geo'
 
 const FALLBACK_NODE_COORDS = {
   'NODE-01': { lat: 12.8608, lng: 74.8404, label: 'House #14 — Pandeshwar Temple Rd' },
@@ -28,18 +16,10 @@ const FALLBACK_NODE_COORDS = {
   'NODE-06': { lat: 12.8569, lng: 74.8428, label: 'Gov School Relief Shelter — Pandeshwar' },
 }
 
-function parseGpsString(gps, fallbackId) {
-  if (typeof gps === 'string') {
-    const match = gps.match(/([-+]?\d+(?:\.\d+)?)\s*°?\s*([NS])?,\s*([-+]?\d+(?:\.\d+)?)\s*°?\s*([EW])?/i)
-    if (match) {
-      let lat = parseFloat(match[1])
-      let lng = parseFloat(match[3])
-      if (match[2]?.toUpperCase() === 'S') lat = -lat
-      if (match[4]?.toUpperCase() === 'W') lng = -lng
-      if (!Number.isNaN(lat) && !Number.isNaN(lng)) return { lat, lng }
-    }
-  }
-  return FALLBACK_NODE_COORDS[fallbackId] || { lat: 12.8605, lng: 74.8402 }
+function resolveNodeCoords(gps, fallbackId, station) {
+  const parsed = parseGeoGps(gps)
+  if (parsed) return parsed
+  return FALLBACK_NODE_COORDS[fallbackId] || { lat: station.lat + 0.0012, lng: station.lng + 0.0012 }
 }
 
 function haversineMeters(lat1, lon1, lat2, lon2) {
@@ -67,8 +47,10 @@ function getNodeStatusTheme(node) {
   return { color: '#10B981', bg: '#ECFDF5', text: '#005236', tag: node.id, pulsing: false }
 }
 
-export default function NavigationMapView({ nodes, selectedId, onSelect, rssiFor }) {
+export default function NavigationMapView({ deptId = 'FD-SEC-04', nodes, selectedId, onSelect, rssiFor }) {
   const t = useT()
+  const FIRE_STATION = useMemo(() => getStationForDept(deptId), [deptId])
+  const NEARBY_MALL = FIRE_STATION.mall || (deptId === 'FD-SEC-04' ? { lat: 12.8577, lng: 74.8383, name: SECTOR.mallCoords?.name || 'Forum Fiza Mall (Nexus Mall)' } : null)
   const mapContainerRef = useRef(null)
   const mapRef = useRef(null)
   const tileLayerRef = useRef(null)
@@ -89,10 +71,10 @@ export default function NavigationMapView({ nodes, selectedId, onSelect, rssiFor
   const mappedNodes = useMemo(
     () =>
       nodes.map((n) => {
-        const pos = parseGpsString(n.gps, n.id)
+        const pos = resolveNodeCoords(n.gps, n.id, FIRE_STATION)
         return { ...n, lat: pos.lat, lng: pos.lng }
       }),
-    [nodes],
+    [nodes, FIRE_STATION],
   )
 
   const targetNode = useMemo(
@@ -258,20 +240,22 @@ export default function NavigationMapView({ nodes, selectedId, onSelect, rssiFor
       }).addTo(route)
     }
 
-    // C. Forum Fiza Mall (Nexus Mall) Landmark Reference Marker
-    const mallIcon = L.divIcon({
-      className: 'kavach-div-icon',
-      html: `<div style="display:flex;align-items:center;gap:5px;background:#FFFBEB;border:1.5px solid #F59E0B;color:#784B00;padding:3px 8px;border-radius:999px;font-family:'Instrument Sans',sans-serif;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 10px rgba(15,23,42,0.12);">
-        <span>🏬</span><span>Forum Fiza Mall</span>
-      </div>`,
-      iconSize: [130, 26],
-      iconAnchor: [65, 13],
-    })
-    L.marker([NEARBY_MALL.lat, NEARBY_MALL.lng], { icon: mallIcon, interactive: true })
-      .bindPopup(`<strong>${NEARBY_MALL.name}</strong><br/>Pandeshwar Rd, Mangaluru<br/>~150m south of Fire Station`)
-      .addTo(markers)
+    // C. Forum Fiza Mall (Nexus Mall) Landmark Reference Marker (Pandeshwar Sector 04)
+    if (NEARBY_MALL) {
+      const mallIcon = L.divIcon({
+        className: 'kavach-div-icon',
+        html: `<div style="display:flex;align-items:center;gap:5px;background:#FFFBEB;border:1.5px solid #F59E0B;color:#784B00;padding:3px 8px;border-radius:999px;font-family:'Instrument Sans',sans-serif;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 10px rgba(15,23,42,0.12);">
+          <span>🏬</span><span>Forum Fiza Mall</span>
+        </div>`,
+        iconSize: [130, 26],
+        iconAnchor: [65, 13],
+      })
+      L.marker([NEARBY_MALL.lat, NEARBY_MALL.lng], { icon: mallIcon, interactive: true })
+        .bindPopup(`<strong>${NEARBY_MALL.name}</strong><br/>Pandeshwar Rd, Mangaluru<br/>~150m south of Fire Station`)
+        .addTo(markers)
+    }
 
-    // D. Pandeshwar Fire Station Marker (Marked clearly as Fire Station near the Mall!)
+    // D. Fire Station Origin Marker
     const fireStationIcon = L.divIcon({
       className: 'kavach-div-icon',
       html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);">
@@ -279,16 +263,16 @@ export default function NavigationMapView({ nodes, selectedId, onSelect, rssiFor
           🚒
         </div>
         <div style="margin-top:4px;background:#0F172A;color:#FFFFFF;padding:3px 9px;border-radius:999px;font-family:'Plus Jakarta Sans',sans-serif;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 12px rgba(15,23,42,0.3);border:1.5px solid #FFFFFF;">
-          FIRE STATION · Pandeshwar
+          ${FIRE_STATION.name}
         </div>
       </div>`,
-      iconSize: [160, 62],
-      iconAnchor: [80, 22],
+      iconSize: [180, 62],
+      iconAnchor: [90, 22],
     })
 
     L.marker([FIRE_STATION.lat, FIRE_STATION.lng], { icon: fireStationIcon, zIndexOffset: 900 })
       .bindPopup(
-        `<strong>${FIRE_STATION.name}</strong><br/>${FIRE_STATION.sub}<br/><span style="font-family:monospace;font-size:11px;">12.8591° N, 74.8384° E</span>`,
+        `<strong>${FIRE_STATION.name}</strong><br/>${FIRE_STATION.sub}<br/><span style="font-family:monospace;font-size:11px;">${FIRE_STATION.lat.toFixed(4)}° N, ${FIRE_STATION.lng.toFixed(4)}° E</span>`,
       )
       .addTo(markers)
 
@@ -323,7 +307,7 @@ export default function NavigationMapView({ nodes, selectedId, onSelect, rssiFor
       )
       marker.addTo(markers)
     }
-  }, [mappedNodes, currentId, meshVisible, routeState.coords, onSelect, rssiFor])
+  }, [mappedNodes, currentId, meshVisible, routeState.coords, onSelect, rssiFor, FIRE_STATION, NEARBY_MALL])
 
   const recenterFireStation = () => {
     mapRef.current?.flyTo([FIRE_STATION.lat, FIRE_STATION.lng], 16, { duration: 0.6 })

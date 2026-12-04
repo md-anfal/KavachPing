@@ -17,7 +17,22 @@ import {
 import { useT } from '../../lib/settings'
 import LanguagePill from '../LanguagePill'
 import StoredRecordsModal from '../StoredRecordsModal'
+import HouseLocationPicker from '../HouseLocationPicker'
 import { api } from '../../lib/api'
+
+function ShowPasswordCheckbox({ checked, onChange, label }) {
+  return (
+    <label className="inline-flex items-center gap-2 self-start text-xs text-light-on-surface-variant cursor-pointer select-none">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="h-4 w-4 rounded border-light-outline-variant text-light-primary focus:ring-light-primary"
+      />
+      <span>{label}</span>
+    </label>
+  )
+}
 
 function HouseShieldIllustration() {
   return (
@@ -49,21 +64,25 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
     identifier: '',
     password: '',
   })
+  const [showCitizenLoginPwd, setShowCitizenLoginPwd] = useState(false)
 
   const [citizenReg, setCitizenReg] = useState({
     name: '',
     phone: '',
-    houseId: '',
     address: '',
     deptId: 'FD-SEC-04',
     notes: '',
+    occupants: 2,
     password: '',
   })
+  const [showCitizenRegPwd, setShowCitizenRegPwd] = useState(false)
+  const [regLocation, setRegLocation] = useState(null)
 
   const [officerLogin, setOfficerLogin] = useState({
     loginId: '',
     password: '',
   })
+  const [showOfficerPwd, setShowOfficerPwd] = useState(false)
 
   useEffect(() => {
     api
@@ -97,16 +116,22 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
         setCitizenError(t('gateway.required'))
         return
       }
+      if (!regLocation?.lat || !regLocation?.lng) {
+        setCitizenError(t('gateway.pinRequired'))
+        return
+      }
       setLoadingRole('citizen')
       try {
         const res = await api.registerCitizen({
-          house_id: citizenReg.houseId.trim() || undefined,
           head_of_household: citizenReg.name.trim(),
           phone_number: citizenReg.phone.trim(),
           address_landmark: citizenReg.address.trim(),
           assigned_fire_dept_id: citizenReg.deptId,
           password: citizenReg.password,
+          occupants_count: Number(citizenReg.occupants) || 2,
           vulnerability_notes: citizenReg.notes.trim() || undefined,
+          lat: regLocation.lat,
+          lng: regLocation.lng,
         })
         if (res?.session) onEnter(res.session)
       } catch (err) {
@@ -259,18 +284,25 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       />
                     </label>
 
-                    <label className="flex flex-col gap-1.5">
-                      <span className="text-xs font-semibold text-light-on-surface">{t('gateway.password')}</span>
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        value={citizenLogin.password}
-                        onChange={(e) => setCitizenLogin({ ...citizenLogin, password: e.target.value })}
-                        placeholder={t('gateway.passwordPlaceholder')}
-                        className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface placeholder:text-light-outline text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
-                        required
+                    <div className="flex flex-col gap-1.5">
+                      <label className="flex flex-col gap-1.5">
+                        <span className="text-xs font-semibold text-light-on-surface">{t('gateway.password')}</span>
+                        <input
+                          type={showCitizenLoginPwd ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={citizenLogin.password}
+                          onChange={(e) => setCitizenLogin({ ...citizenLogin, password: e.target.value })}
+                          placeholder={t('gateway.passwordPlaceholder')}
+                          className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface placeholder:text-light-outline text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
+                          required
+                        />
+                      </label>
+                      <ShowPasswordCheckbox
+                        checked={showCitizenLoginPwd}
+                        onChange={setShowCitizenLoginPwd}
+                        label={t('gateway.showPassword')}
                       />
-                    </label>
+                    </div>
                   </div>
                 ) : (
                   <div className="flex flex-col gap-3">
@@ -315,7 +347,10 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                         <span className="text-xs font-semibold text-light-on-surface">{t('gateway.ward')}</span>
                         <select
                           value={citizenReg.deptId}
-                          onChange={(e) => setCitizenReg({ ...citizenReg, deptId: e.target.value })}
+                          onChange={(e) => {
+                            setCitizenReg({ ...citizenReg, deptId: e.target.value })
+                            setRegLocation(null)
+                          }}
                           className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
                         >
                           {fireDepts.map((d) => (
@@ -327,28 +362,68 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                       </label>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="sm:col-span-2 flex flex-col gap-1.5">
+                        <label className="flex flex-col gap-1">
+                          <span className="text-xs font-semibold text-light-on-surface">{t('gateway.password')}</span>
+                          <input
+                            type={showCitizenRegPwd ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={citizenReg.password}
+                            onChange={(e) => setCitizenReg({ ...citizenReg, password: e.target.value })}
+                            placeholder={t('gateway.passwordPlaceholder')}
+                            className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
+                            required
+                          />
+                        </label>
+                        <ShowPasswordCheckbox
+                          checked={showCitizenRegPwd}
+                          onChange={setShowCitizenRegPwd}
+                          label={t('gateway.showPassword')}
+                        />
+                      </div>
+
                       <label className="flex flex-col gap-1">
-                        <span className="text-xs font-semibold text-light-on-surface">{t('gateway.password')}</span>
+                        <span className="text-xs font-semibold text-light-on-surface">{t('gateway.occupants')}</span>
                         <input
-                          type="password"
-                          value={citizenReg.password}
-                          onChange={(e) => setCitizenReg({ ...citizenReg, password: e.target.value })}
-                          placeholder={t('gateway.passwordPlaceholder')}
-                          className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
-                          required
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={citizenReg.occupants}
+                          onChange={(e) => setCitizenReg({ ...citizenReg, occupants: e.target.value })}
+                          className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-sm tabular-nums focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
                         />
                       </label>
-                      <label className="flex flex-col gap-1">
-                        <span className="text-xs font-semibold text-light-on-surface">{t('gateway.houseIdOptional')}</span>
-                        <input
-                          type="text"
-                          value={citizenReg.houseId}
-                          onChange={(e) => setCitizenReg({ ...citizenReg, houseId: e.target.value })}
-                          placeholder={t('gateway.houseIdAuto')}
-                          className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-sm font-mono focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
-                        />
-                      </label>
+                    </div>
+
+                    <label className="flex flex-col gap-1">
+                      <span className="text-xs font-semibold text-light-on-surface">{t('gateway.notes')}</span>
+                      <input
+                        type="text"
+                        value={citizenReg.notes}
+                        onChange={(e) => setCitizenReg({ ...citizenReg, notes: e.target.value })}
+                        placeholder={t('gateway.notesPlaceholder')}
+                        className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-xs focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
+                      />
+                    </label>
+
+                    <div className="rounded-xl border border-light-outline-variant bg-light-surface-container-low/70 p-3 flex flex-col gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-light-on-surface">{t('gateway.mapPinTitle')}</p>
+                        <p className="text-[11px] text-light-on-surface-variant">{t('gateway.mapPinSub')}</p>
+                      </div>
+                      <HouseLocationPicker
+                        deptId={citizenReg.deptId}
+                        value={regLocation}
+                        onChange={setRegLocation}
+                        heightClass="h-48"
+                        gpsButtonLabel={t('gateway.useGps')}
+                        confirmedTemplate={t('gateway.pinConfirmed')}
+                        emptyPrompt={t('gateway.pinRequired')}
+                      />
+                      <p className="text-[11px] font-mono text-light-primary font-semibold">
+                        {t('gateway.autoIdHint')}
+                      </p>
                     </div>
                   </div>
                 )}
@@ -419,21 +494,28 @@ export default function RoleGateway({ onEnter, onOpenSetup, onOpenPortal }) {
                     </div>
                   </label>
 
-                  <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-semibold text-light-on-surface">{t('gateway.stationPassword')}</span>
-                    <div className="relative flex items-center">
-                      <Lock className="w-[18px] h-[18px] text-light-outline absolute left-3.5 pointer-events-none" aria-hidden="true" />
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        value={officerLogin.password}
-                        onChange={(e) => setOfficerLogin({ ...officerLogin, password: e.target.value })}
-                        placeholder={t('gateway.stationPasswordPlaceholder')}
-                        className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
-                        required
-                      />
-                    </div>
-                  </label>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-xs font-semibold text-light-on-surface">{t('gateway.stationPassword')}</span>
+                      <div className="relative flex items-center">
+                        <Lock className="w-[18px] h-[18px] text-light-outline absolute left-3.5 pointer-events-none" aria-hidden="true" />
+                        <input
+                          type={showOfficerPwd ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={officerLogin.password}
+                          onChange={(e) => setOfficerLogin({ ...officerLogin, password: e.target.value })}
+                          placeholder={t('gateway.stationPasswordPlaceholder')}
+                          className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface text-sm focus:border-light-primary focus:ring-2 focus:ring-light-primary-container focus:outline-none"
+                          required
+                        />
+                      </div>
+                    </label>
+                    <ShowPasswordCheckbox
+                      checked={showOfficerPwd}
+                      onChange={setShowOfficerPwd}
+                      label={t('gateway.showPassword')}
+                    />
+                  </div>
 
                   <p className="text-xs text-light-on-surface-variant flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-light-primary shrink-0" aria-hidden="true" />

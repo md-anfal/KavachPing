@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
-import { Search } from 'lucide-react'
+import { Pencil, Search, Trash2 } from 'lucide-react'
 import { useT } from '../../lib/settings'
 
-export default function NodeRail({ nodes, selectedId, onSelect, rssiFor }) {
+export default function NodeRail({ nodes, selectedId, onSelect, rssiFor, onEditHouse, onDeleteHouse }) {
   const t = useT()
   const [filter, setFilter] = useState('ALL')
   const [search, setSearch] = useState('')
@@ -125,9 +125,51 @@ export default function NodeRail({ nodes, selectedId, onSelect, rssiFor }) {
 
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="text-light-on-surface-variant truncate">{node.address_landmark || node.vulnerability}</span>
-                <span className="font-mono text-[11px] text-light-on-surface-variant tabular-nums shrink-0">
-                  {rssiFor(node)} dBm
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="font-mono text-[11px] text-light-on-surface-variant tabular-nums">
+                    {rssiFor(node)} dBm
+                  </span>
+                  {onEditHouse && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onEditHouse(node)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.stopPropagation()
+                          onEditHouse(node)
+                        }
+                      }}
+                      title="Edit house"
+                      className="p-1 rounded-md hover:bg-white/80 text-light-primary"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </span>
+                  )}
+                  {onDeleteHouse && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onDeleteHouse(node)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.stopPropagation()
+                          onDeleteHouse(node)
+                        }
+                      }}
+                      title="Delete house"
+                      className="p-1 rounded-md hover:bg-critical-tint text-critical-red"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </span>
+                  )}
+                </div>
               </div>
             </button>
           )
