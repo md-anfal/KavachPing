@@ -21,19 +21,28 @@ let lastSyncCheckAt = 0
 
 const SNAPSHOT_KEY = 'kavachping:db:snapshot:v2'
 
-function getRemoteKvConfig() {
-  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '')
-  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim()
-  if (url && token) return { url, token }
+function getRemoteStoreConfig() {
+  const fbUrl = (process.env.FIREBASE_DATABASE_URL || '').trim().replace(/\/+$/, '')
+  const fbAuth = (process.env.FIREBASE_DATABASE_SECRET || '').trim()
+  if (fbUrl) {
+    return { type: 'firebase', url: fbUrl, token: fbAuth }
+  }
+  const kvUrl = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '')
+  const kvToken = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim()
+  if (kvUrl && kvToken) {
+    return { type: 'kv', url: kvUrl, token: kvToken }
+  }
   return null
 }
 
 export function isRemoteKvEnabled() {
-  return Boolean(getRemoteKvConfig())
+  return Boolean(getRemoteStoreConfig())
 }
 
 export function getPersistenceMode() {
-  if (isRemoteKvEnabled()) return 'vercel-kv-sync'
+  const store = getRemoteStoreConfig()
+  if (store?.type === 'firebase') return 'firebase-rtdb-sync'
+  if (store?.type === 'kv') return 'vercel-kv-sync'
   if (process.env.VERCEL) return 'ephemeral-vercel-tmp'
   return 'local-sqlite'
 }
@@ -137,47 +146,64 @@ function applySnapshotObject(db, snapshot) {
 }
 
 export async function syncDbBeforeRead(force = false) {
-  const kv = getRemoteKvConfig()
-  if (!kv) return
+  const store = getRemoteStoreConfig()
+  if (!store) return
   const now = Date.now()
   if (!force && now - lastSyncCheckAt < 1200) return
   lastSyncCheckAt = now
   try {
-    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(SNAPSHOT_KEY)}`, {
-      headers: { Authorization: `Bearer ${kv.token}` },
-    })
-    if (!resp.ok) return
-    const json = await resp.json()
-    if (!json?.result) return
-    const snapshot = typeof json.result === 'string' ? JSON.parse(json.result) : json.result
+    let snapshot = null
+    if (store.type === 'firebase') {
+      const authQs = store.token ? `?auth=${encodeURIComponent(store.token)}` : ''
+      const resp = await fetch(`${store.url}/kavachping_snapshot.json${authQs}`)
+      if (!resp.ok) return
+      snapshot = await resp.json()
+    } else {
+      const resp = await fetch(`${store.url}/get/${encodeURIComponent(SNAPSHOT_KEY)}`, {
+        headers: { Authorization: `Bearer ${store.token}` },
+      })
+      if (!resp.ok) return
+      const json = await resp.json()
+      if (!json?.result) return
+      snapshot = typeof json.result === 'string' ? JSON.parse(json.result) : json.result
+    }
     if (snapshot?.version && snapshot.version > localSnapshotVersion) {
       const db = getDb()
       applySnapshotObject(db, snapshot)
       localSnapshotVersion = snapshot.version
     }
   } catch {
-    /* ignore transient remote KV read errors and keep serving local SQLite */
+    /* ignore transient remote read errors and keep serving local SQLite */
   }
 }
 
 export async function syncDbAfterWrite() {
-  const kv = getRemoteKvConfig()
-  if (!kv) return
+  const store = getRemoteStoreConfig()
+  if (!store) return
   try {
     const db = getDb()
     localSnapshotVersion = Math.max(localSnapshotVersion + 1, Date.now())
     const snapshot = exportSnapshotObject(db, localSnapshotVersion)
-    await fetch(kv.url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${kv.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(['SET', SNAPSHOT_KEY, JSON.stringify(snapshot)]),
-    })
+    if (store.type === 'firebase') {
+      const authQs = store.token ? `?auth=${encodeURIComponent(store.token)}` : ''
+      await fetch(`${store.url}/kavachping_snapshot.json${authQs}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(snapshot),
+      })
+    } else {
+      await fetch(store.url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${store.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(['SET', SNAPSHOT_KEY, JSON.stringify(snapshot)]),
+      })
+    }
     lastSyncCheckAt = Date.now()
   } catch {
-    /* ignore remote KV write failures */
+    /* ignore remote write failures */
   }
 }
 

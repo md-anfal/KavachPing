@@ -99,6 +99,13 @@ export default function CommandCenter({
   const [editingHouse, setEditingHouse] = useState(null)
   const [deletingHouse, setDeletingHouse] = useState(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
+  const [persistenceMode, setPersistenceMode] = useState('')
+
+  useEffect(() => {
+    api.getHealth().then((res) => {
+      if (res?.persistence) setPersistenceMode(res.persistence)
+    }).catch(() => {})
+  }, [])
 
   const notify = useCallback((message, tone = 'info', title = 'STATION ALERT') => {
     setToast({ id: Date.now(), message, tone, title })
@@ -355,6 +362,14 @@ export default function CommandCenter({
 
   return (
     <div className="space-y-4">
+      {persistenceMode === 'ephemeral-vercel-tmp' && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-caution-amber bg-caution-tint px-4 py-2.5 text-xs text-on-caution-tint">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Vercel Temporary Storage Active:</strong> Set <code className="font-mono">FIREBASE_DATABASE_URL</code> (Firebase Realtime DB) or <code className="font-mono">KV_REST_API_URL</code> + <code className="font-mono">KV_REST_API_TOKEN</code> in Vercel Environment Variables and redeploy so new registrations persist across serverless containers.
+          </span>
+        </div>
+      )}
       <MissionHeader
         nodes={nodes}
         subView={subView}

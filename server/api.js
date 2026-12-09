@@ -1424,6 +1424,7 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
 
       const result = {
         database_file: 'kavachping.db (AES-256-GCM Phone Encryption Active)',
+        persistence: getPersistenceMode(),
         retrieved_at: new Date().toISOString(),
       }
 

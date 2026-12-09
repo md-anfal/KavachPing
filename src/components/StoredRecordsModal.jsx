@@ -76,7 +76,13 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
                 </span>
               </div>
               <p className="font-mono text-[9px] uppercase tracking-[0.1em] text-ink-400">
-                Persistent On-Disk State · Survives page refreshes &amp; restarts
+                {data?.persistence === 'ephemeral-vercel-tmp'
+                  ? 'Vercel Temporary /tmp Mode · Connect Firebase RTDB or Vercel KV for cross-request persistence'
+                  : data?.persistence === 'firebase-rtdb-sync'
+                  ? 'Synced to Firebase Realtime Database · Survives serverless restarts'
+                  : data?.persistence === 'vercel-kv-sync'
+                  ? 'Synced to Vercel KV / Upstash Redis · Survives serverless restarts'
+                  : 'Persistent On-Disk State · Survives page refreshes & restarts'}
               </p>
             </div>
           </div>
@@ -169,6 +175,18 @@ export default function StoredRecordsModal({ open, onClose, defaultTable = 'hous
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {data?.persistence === 'ephemeral-vercel-tmp' && (
+            <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-caution-amber bg-caution-tint px-4 py-3 text-xs text-on-caution-tint">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Cloud Database Not Connected on Vercel Yet</p>
+                <p className="mt-0.5">
+                  Vercel is currently using temporary <code className="font-mono">/tmp</code> storage, so newly registered citizens vanish across serverless instances/cold starts. Add <code className="font-mono">FIREBASE_DATABASE_URL</code> (Firebase Realtime DB) or connect <strong>Upstash Redis / Vercel KV</strong> in Vercel Environment Variables and redeploy.
+                </p>
+              </div>
+            </div>
+          )}
+
           {loading && (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <RefreshCw className="h-8 w-8 animate-spin text-telemetry" />
