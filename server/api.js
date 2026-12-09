@@ -1,4 +1,4 @@
-import { getDb } from './db.js'
+import { getDb, getPersistenceMode, syncDbAfterWrite, syncDbBeforeRead } from './db.js'
 import {
   blindIndex,
   decryptPII,
@@ -8,7 +8,6 @@ import {
   maskPhone,
   normalizePhone,
   signSessionToken,
-  verifyEsp32Key,
   verifyPassword,
   verifySessionToken,
 } from './security.js'
@@ -22,27 +21,68 @@ import {
   isValidCoords,
 } from '../shared/geo.js'
 
-function sendJson(res, status, data) {
+const ESP32_ROUTES = new Set([
+  '/api/esp32',
+  '/api/esp32/heartbeat',
+  '/api/esp32/event',
+  '/api/esp32/data',
+  '/api/esp32/telemetry',
+  '/api/telemetry',
+  '/api/sensor',
+])
+
+function isEsp32Route(pathname) {
+  return ESP32_ROUTES.has(pathname) || pathname.startsWith('/api/esp32/')
+}
+
+function sendJson(res, status, data, { openCors = false } = {}) {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json')
   res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.setHeader('X-Frame-Options', 'DENY')
-  res.setHeader('Referrer-Policy', 'no-referrer')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-ESP32-Key')
+  if (!openCors) {
+    res.setHeader('X-Frame-Options', 'DENY')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', openCors ? '*' : 'Content-Type, Authorization, X-ESP32-Key')
   res.end(JSON.stringify(data))
 }
 
-function readBody(req) {
+function parseRawBodyText(raw, contentType = '') {
+  const text = String(raw || '').trim()
+  if (!text) return {}
+  if (contentType.includes('application/x-www-form-urlencoded') || (!text.startsWith('{') && !text.startsWith('[') && text.includes('='))) {
+    try {
+      const params = new URLSearchParams(text)
+      const out = {}
+      for (const [k, v] of params.entries()) out[k] = v
+      return out
+    } catch {
+      return {}
+    }
+  }
+  try {
+    return JSON.parse(text)
+  } catch {
+    return {}
+  }
+}
+
+function readBody(req, urlObj = null) {
+  const queryData = {}
+  if (urlObj) {
+    for (const [k, v] of urlObj.searchParams.entries()) {
+      queryData[k] = v
+    }
+  }
   if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
-    return Promise.resolve(req.body)
+    return Promise.resolve({ ...queryData, ...req.body })
   }
   if (typeof req.body === 'string') {
-    try {
-      return Promise.resolve(req.body ? JSON.parse(req.body) : {})
-    } catch {
-      return Promise.resolve({})
-    }
+    const parsed = parseRawBodyText(req.body, req.headers?.['content-type'] || '')
+    return Promise.resolve({ ...queryData, ...parsed })
   }
   return new Promise((resolve) => {
     let body = ''
@@ -53,11 +93,8 @@ function readBody(req) {
       }
     })
     req.on('end', () => {
-      try {
-        resolve(body ? JSON.parse(body) : {})
-      } catch {
-        resolve({})
-      }
+      const parsed = parseRawBodyText(body, req.headers?.['content-type'] || '')
+      resolve({ ...queryData, ...parsed })
     })
   })
 }
@@ -242,16 +279,67 @@ function generateSectorIds(db, deptId) {
   }
 }
 
-export async function handleApiRequest(req, res) {
+export async function handleApiRequest(req, realRes) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
   const pathname = url.pathname
   const method = req.method
+  const openCors = isEsp32Route(pathname)
 
   if (method === 'OPTIONS') {
-    return sendJson(res, 200, { ok: true })
+    return sendJson(realRes, 200, { ok: true }, { openCors })
   }
 
   const db = getDb()
+
+  // Direct SSE stream skips response buffering
+  if (pathname === '/api/stream' && method === 'GET') {
+    await syncDbBeforeRead(false)
+    const auth = verifySessionToken(req, url)
+    if (!auth) {
+      return sendJson(realRes, 401, { error: 'Authentication required to open real-time telemetry stream.' })
+    }
+    const deptId = auth.dept_id || auth.assigned_fire_dept_id || url.searchParams.get('dept_id') || null
+    addSseClient(req, realRes, { deptId })
+    return
+  }
+
+  // Capture response so mutating requests flush persistent remote KV snapshot before HTTP completes
+  let captured = null
+  const capturedHeaders = {}
+  const res = {
+    statusCode: 200,
+    setHeader(k, v) {
+      capturedHeaders[k] = v
+    },
+    end(payload) {
+      captured = { statusCode: this.statusCode, headers: capturedHeaders, body: payload }
+    },
+  }
+
+  const isEsp32Push = ESP32_ROUTES.has(pathname) && (method === 'POST' || method === 'GET' || method === 'PUT')
+  const isMutating = method !== 'GET' || isEsp32Push
+
+  try {
+    await syncDbBeforeRead(isMutating)
+    await routeApiRequest(req, res, db, url, pathname, method, openCors)
+  } catch (err) {
+    console.error('API Error:', err)
+    sendJson(res, 500, { error: 'Internal Server Error' }, { openCors })
+  }
+
+  if (captured) {
+    if (isMutating && captured.statusCode < 400) {
+      await syncDbAfterWrite()
+    }
+    realRes.statusCode = captured.statusCode
+    for (const [k, v] of Object.entries(captured.headers)) {
+      realRes.setHeader(k, v)
+    }
+    realRes.end(captured.body)
+  }
+}
+
+async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
   const auth = verifySessionToken(req, url)
 
   try {
@@ -260,21 +348,13 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, {
         status: 'ok',
         engine: 'KavachPing Persistent Encrypted Engine (SQLite WAL + AES-256-GCM)',
+        persistence: getPersistenceMode(),
         providers: getProviderStatus(),
         esp32Ready: true,
+        esp32Unrestricted: true,
         uptime: process.uptime(),
         timestamp: new Date().toISOString(),
       })
-    }
-
-    // 2. Real-Time SSE Stream
-    if (pathname === '/api/stream' && method === 'GET') {
-      if (!auth) {
-        return sendJson(res, 401, { error: 'Authentication required to open real-time telemetry stream.' })
-      }
-      const deptId = auth.dept_id || auth.assigned_fire_dept_id || url.searchParams.get('dept_id') || null
-      addSseClient(req, res, { deptId })
-      return
     }
 
     // 3. Fire Departments Public Summary (No secrets)
@@ -351,13 +431,7 @@ export async function handleApiRequest(req, res) {
 
     // 6. Citizen / House Registration (AES-256-GCM PII Encryption + scrypt password + private map coordinates)
     if (pathname === '/api/auth/citizen/register' && method === 'POST') {
-      const regRateKey = getRateKey(req, '__register__')
-      const regLimit = checkLoginRateLimit(regRateKey)
-      if (regLimit.blocked) {
-        return sendJson(res, 429, { error: `Too many registration attempts. Try again in ${regLimit.retryAfterSec}s.` })
-      }
-
-      const body = await readBody(req)
+      const body = await readBody(req, url)
       const {
         head_of_household,
         phone_number,
@@ -446,7 +520,6 @@ export async function handleApiRequest(req, res) {
         encPhone, maskPhone(normPhone), pHash, 'en', 'HOUSEHOLD', 1, now,
       )
 
-      recordLoginFailure(regRateKey)
       addAuditLog(db, 'REGISTRATION', finalHouseId, 'citizen', `Encrypted household registered (${finalNodeId} / ${finalHouseId}) under ${dept.dept_name} at ${gpsCoords}`)
       broadcastSse('house_registered', {
         house_id: finalHouseId,
@@ -766,7 +839,7 @@ export async function handleApiRequest(req, res) {
 
     // 10. Update House Sensor / Emergency Status
     if (pathname.startsWith('/api/houses/') && pathname.endsWith('/status') && method === 'POST') {
-      if (!auth && !verifyEsp32Key(req)) {
+      if (!auth) {
         return sendJson(res, 401, { error: 'Authentication required.' })
       }
       const houseId = decodeURIComponent(pathname.replace('/api/houses/', '').replace('/status', ''))
@@ -941,47 +1014,140 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, { logs, providers: getProviderStatus() })
     }
 
-    // 14. REAL ESP32 TELEMETRY HEARTBEAT ENDPOINT
-    if (pathname === '/api/esp32/heartbeat' && method === 'POST') {
-      const body = await readBody(req)
-      if (!verifyEsp32Key(req, body) && auth?.role !== 'officer') {
-        return sendJson(res, 401, { error: 'Invalid or missing X-ESP32-Key hardware credential.' })
-      }
+    // 14 & 15. OPEN, UNRESTRICTED ESP32 HARDWARE INGESTION (Accepts JSON, Form, or Query Params over POST or GET)
+    if (pathname === '/api/esp32/logs' && method === 'GET') {
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 15)))
+      const deptId = url.searchParams.get('dept_id')
+      const rows = deptId
+        ? db.prepare('SELECT * FROM esp32_packets WHERE dept_id = ? ORDER BY received_at DESC LIMIT ?').all(deptId, limit)
+        : db.prepare('SELECT * FROM esp32_packets ORDER BY received_at DESC LIMIT ?').all(limit)
+      return sendJson(res, 200, { packets: rows, count: rows.length }, { openCors: true })
+    }
 
-      const {
-        node_id = 'NODE-01',
-        dept_id = 'FD-SEC-04',
-        rssi = -58,
-        tilt_deg = 1.5,
-        gas_ppm = 115,
-        acoustic_db = 36,
-        victim_conf = 0.04,
-        tap = false,
-        battery = 92,
-      } = body
+    if (ESP32_ROUTES.has(pathname) && (method === 'POST' || method === 'GET' || method === 'PUT')) {
+      const body = await readBody(req, url)
 
-      const house = db.prepare('SELECT * FROM houses_citizens WHERE node_id = ? OR house_id = ?').get(node_id, node_id)
-      const targetDept = house?.assigned_fire_dept_id || dept_id
+      const rawNode = String(
+        body.node_id ?? body.nodeId ?? body.device_id ?? body.deviceId ?? body.id ?? 'NODE-01',
+      ).trim()
+      const normalizedNodeId = /^\d+$/.test(rawNode)
+        ? `NODE-${rawNode.padStart(2, '0')}`
+        : rawNode.toUpperCase()
+
+      const rawDept = String(
+        body.dept_id ?? body.deptId ?? body.sector_id ?? body.sector ?? '',
+      ).trim().toUpperCase()
+      const resolvedDeptInput = /^\d+$/.test(rawDept)
+        ? `FD-SEC-${rawDept.padStart(2, '0')}`
+        : rawDept
+
+      let house = db
+        .prepare('SELECT * FROM houses_citizens WHERE node_id = ? OR house_id = ?')
+        .get(normalizedNodeId, rawNode)
+
+      const fallbackDept = db.prepare('SELECT dept_id FROM fire_departments WHERE dept_id = ?').get(resolvedDeptInput)
+        ? resolvedDeptInput
+        : 'FD-SEC-04'
+      const targetDept = house?.assigned_fire_dept_id || fallbackDept
       const now = new Date().toISOString()
 
-      let autoStatus = 'SAFE'
-      if (Number(tilt_deg) >= 28 || tap) autoStatus = 'COLLAPSE_ALERT'
-      else if (Number(gas_ppm) >= 450) autoStatus = 'GAS_ALERT'
+      const tiltDeg = Number(body.tilt_deg ?? body.tilt ?? body.angle ?? body.pitch ?? body.imu_tilt ?? 1.5) || 0
+      const gasPpm = Number(body.gas_ppm ?? body.gas ?? body.mq2 ?? body.ppm ?? body.smoke ?? 110) || 0
+      const rssi = Number(body.rssi ?? body.rssi_dbm ?? body.wifi_rssi ?? -56) || -56
+      const battery = Math.max(0, Math.min(100, Number(body.battery ?? body.battery_pct ?? body.batt ?? 92) || 92))
+      const rawTap = body.tap ?? body.knock ?? body.victim_tap ?? body.impact ?? false
+      const isTap = rawTap === true || rawTap === 1 || String(rawTap).toLowerCase() === 'true' || String(rawTap) === '1'
+      const acousticDb = Number(body.acoustic_db ?? body.db ?? body.sound ?? body.mic ?? (isTap ? 82 : 36)) || 36
+      const victimConf = Number(body.victim_conf ?? body.confidence ?? body.conf ?? body.ai_conf ?? (isTap ? 0.94 : 0.04)) || 0
+
+      const rawEvent = String(
+        body.event_type ?? body.event ?? body.status ?? body.alert ?? (body.sos ? 'CITIZEN_SOS' : ''),
+      ).trim().toUpperCase()
+
+      let nextStatus = 'SAFE'
+      if (rawEvent === 'LANDSLIDE_LARGE_SCALE' || rawEvent === 'LANDSLIDE') {
+        nextStatus = 'LANDSLIDE_LARGE_SCALE'
+      } else if (rawEvent === 'COLLAPSE_ALERT' || rawEvent === 'COLLAPSE') {
+        nextStatus = 'COLLAPSE_ALERT'
+      } else if (rawEvent === 'GAS_ALERT' || rawEvent === 'GAS' || rawEvent === 'SMOKE') {
+        nextStatus = 'GAS_ALERT'
+      } else if (rawEvent === 'CITIZEN_SOS' || rawEvent === 'SOS') {
+        nextStatus = 'CITIZEN_SOS'
+      } else if (rawEvent === 'SAFE' || rawEvent === 'OK' || rawEvent === 'NORMAL') {
+        nextStatus = 'SAFE'
+      } else if (tiltDeg >= 28 || isTap) {
+        nextStatus = 'COLLAPSE_ALERT'
+      } else if (gasPpm >= 450) {
+        nextStatus = 'GAS_ALERT'
+      }
 
       const telemetryObj = {
-        acoustic: { victim: Number(victim_conf), noise: Math.max(0, 1 - Number(victim_conf)), db: Number(acoustic_db) },
-        seismic: { tilt: Number(tilt_deg), tap: Boolean(tap), conf: Number(victim_conf) },
-        gas: Number(gas_ppm),
-        battery: Number(battery),
+        acoustic: { victim: victimConf, noise: Math.max(0, 1 - victimConf), db: acousticDb },
+        seismic: { tilt: tiltDeg, tap: isTap || nextStatus === 'COLLAPSE_ALERT', conf: victimConf },
+        gas: gasPpm,
+        battery,
         espNowLink: 'LIVE_HARDWARE',
       }
 
-      if (house) {
+      // Auto-register previously unseen hardware node into target fire sector so FIRE-04 receives it immediately
+      if (!house) {
+        const station = getStationForDept(targetDept)
+        const hasGps = isValidCoords(body.lat, body.lng)
+        const lat = hasGps ? Number(body.lat) : station.lat + 0.0014
+        const lng = hasGps ? Number(body.lng) : station.lng + 0.0014
+        const gpsCoords = formatGpsString(lat, lng)
+        const { distanceM, angleDeg } = computeDistanceAndAngle(station.lat, station.lng, lat, lng)
+        const hwHouseId = `KP-HW-${normalizedNodeId.replace(/[^A-Z0-9-]/g, '')}`
+        const randPwd = hashPassword(`${Date.now()}-${Math.random()}`)
+        const hwStatus = nextStatus === 'LANDSLIDE_LARGE_SCALE' ? 'LANDSLIDE_ALERT' : nextStatus
+
         db.prepare(`
-          UPDATE houses_citizens
-          SET sensor_status = ?, last_rssi_dbm = ?, telemetry_json = ?, last_updated_at = ?
-          WHERE house_id = ?
-        `).run(autoStatus, Number(rssi), JSON.stringify(telemetryObj), now, house.house_id)
+          INSERT OR IGNORE INTO houses_citizens (
+            house_id, node_id, head_of_household, phone_number, phone_hash, address_landmark,
+            assigned_fire_dept_id, password_hash, vulnerability_notes, structure_type,
+            occupants_count, sensor_status, last_rssi_dbm, distance_m, angle_deg,
+            gps_coords, telemetry_json, personal_reminder_days, personal_reminder_phone,
+            last_updated_at, created_at
+          ) VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 15, '', ?, ?)
+        `).run(
+          hwHouseId,
+          normalizedNodeId,
+          String(body.name || `ESP32 Unit (${normalizedNodeId})`).slice(0, 100),
+          String(body.locality || body.address || `Live ESP32 Hardware · ${targetDept}`).slice(0, 200),
+          targetDept,
+          randPwd,
+          'Auto-enrolled live ESP32 hardware sentinel node',
+          'ESP32 Hardware Node',
+          1,
+          hwStatus,
+          rssi,
+          distanceM,
+          angleDeg,
+          gpsCoords,
+          JSON.stringify(telemetryObj),
+          now,
+          now,
+        )
+        house = db.prepare('SELECT * FROM houses_citizens WHERE node_id = ?').get(normalizedNodeId)
+        broadcastSse('house_registered', {
+          house_id: house.house_id,
+          node_id: normalizedNodeId,
+          dept_id: targetDept,
+          head_of_household: house.head_of_household,
+          distance_m: distanceM,
+        }, { deptId: targetDept })
+      }
+
+      // Optional GPS update if ESP32 includes live lat/lng
+      let extraGpsSql = ''
+      const extraGpsParams = []
+      if (isValidCoords(body.lat, body.lng) && house) {
+        const station = getStationForDept(targetDept)
+        const numLat = Number(body.lat)
+        const numLng = Number(body.lng)
+        const { distanceM, angleDeg } = computeDistanceAndAngle(station.lat, station.lng, numLat, numLng)
+        extraGpsSql = ', gps_coords = ?, distance_m = ?, angle_deg = ?'
+        extraGpsParams.push(formatGpsString(numLat, numLng), distanceM, angleDeg)
       }
 
       db.prepare(`
@@ -990,84 +1156,31 @@ export async function handleApiRequest(req, res) {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         `PKT-${Date.now()}-${Math.floor(Math.random() * 999)}`,
-        node_id, targetDept, autoStatus, Number(rssi), Number(tilt_deg), Number(gas_ppm),
-        Number(acoustic_db), Number(victim_conf), Number(battery), JSON.stringify(body), now,
+        normalizedNodeId, targetDept, nextStatus, rssi, tiltDeg, gasPpm,
+        acousticDb, victimConf, battery, JSON.stringify(body), now,
       )
 
-      broadcastSse('esp32_telemetry', {
-        node_id,
-        dept_id: targetDept,
-        status: autoStatus,
-        rssi: Number(rssi),
-        telemetry: telemetryObj,
-        received_at: now,
-      }, { deptId: targetDept })
-
-      return sendJson(res, 200, { ok: true, node_id, status: autoStatus, received_at: now })
-    }
-
-    // 15. REAL ESP32 EMERGENCY EVENT ENDPOINT (Includes LANDSLIDE_LARGE_SCALE -> Notifies ALL locality phones!)
-    if (pathname === '/api/esp32/event' && method === 'POST') {
-      const body = await readBody(req)
-      if (!verifyEsp32Key(req, body) && auth?.role !== 'officer') {
-        return sendJson(res, 401, { error: 'Invalid or missing X-ESP32-Key hardware credential.' })
-      }
-
-      const {
-        node_id = 'NODE-01',
-        dept_id = 'FD-SEC-04',
-        event_type = 'LANDSLIDE_LARGE_SCALE',
-        tilt_deg = 38.6,
-        gas_ppm = 140,
-        victim_conf = 0.94,
-        rssi = -42,
-        locality = 'Hillside Lane · Sector 04',
-      } = body
-
-      const triggerHouse = db.prepare('SELECT * FROM houses_citizens WHERE node_id = ? OR house_id = ?').get(node_id, node_id)
-      const targetDept = triggerHouse?.assigned_fire_dept_id || dept_id
-      const now = new Date().toISOString()
-
-      db.prepare(`
-        INSERT INTO esp32_packets (
-          packet_id, node_id, dept_id, event_type, rssi_dbm, tilt_deg, gas_ppm, acoustic_db, victim_conf, battery_pct, raw_json, received_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        `EVT-${Date.now()}-${Math.floor(Math.random() * 999)}`,
-        node_id, targetDept, event_type, Number(rssi), Number(tilt_deg), Number(gas_ppm),
-        82, Number(victim_conf), 91, JSON.stringify(body), now,
-      )
-
-      if (event_type === 'LANDSLIDE_LARGE_SCALE') {
-        // 1. Update every node in this locality to LANDSLIDE_ALERT
-        const landslideTelemetry = JSON.stringify({
-          acoustic: { victim: Number(victim_conf), noise: 0.08, db: 82 },
-          seismic: { tilt: Number(tilt_deg), tap: true, conf: Number(victim_conf) },
-          gas: Number(gas_ppm),
-          battery: 91,
-          espNowLink: 'LANDSLIDE_LOCK',
-        })
-
+      if (nextStatus === 'LANDSLIDE_LARGE_SCALE') {
+        const locality = String(body.locality || house?.address_landmark || `Sector ${extractSectorCode(targetDept)}`)
         db.prepare(`
           UPDATE houses_citizens
           SET sensor_status = 'LANDSLIDE_ALERT', last_updated_at = ?
           WHERE assigned_fire_dept_id = ?
         `).run(now, targetDept)
 
-        if (triggerHouse) {
+        if (house) {
           db.prepare(`
             UPDATE houses_citizens
-            SET telemetry_json = ?, last_rssi_dbm = ?
+            SET telemetry_json = ?, last_rssi_dbm = ?${extraGpsSql}
             WHERE house_id = ?
-          `).run(landslideTelemetry, Number(rssi), triggerHouse.house_id)
+          `).run(JSON.stringify({ ...telemetryObj, espNowLink: 'LANDSLIDE_LOCK' }), rssi, ...extraGpsParams, house.house_id)
         }
 
-        // 2. Store 4-language locality evacuation broadcast
         const alertId = `ALR-LS-${Date.now()}`
-        const msgEn = `LARGE-SCALE LANDSLIDE ALERT (${node_id}, ${locality}): Tilt ${tilt_deg}°. Evacuate immediately to Gov School / Community Hall Relief Shelter!`
-        const msgKn = `ಬೃಹತ್ ಭೂಕುಸಿತ ಎಚ್ಚರಿಕೆ (${node_id}, ${locality}): ${tilt_deg}° ಟಿಲ್ಟ್ ಪತ್ತೆಯಾಗಿದೆ. ತಕ್ಷಣವೇ ಸರ್ಕಾರಿ ಶಾಲೆ / ಸಮುದಾಯ ಭವನ ಪರಿಹಾರ ಕೇಂದ್ರಕ್ಕೆ ತೆರಳಿ!`
-        const msgHi = `बड़े पैमाने पर भूस्खलन चेतावनी (${node_id}, ${locality}): ${tilt_deg}° झुकाव। तुरंत सरकारी स्कूल / सामुदायिक राहत आश्रय की ओर निकलें!`
-        const msgTcy = `ಮಲ್ಲ ಗುಡ್ಡೆ ಜರಿಪು ಎಚ್ಚರಿಕೆ (${node_id}, ${locality}): ${tilt_deg}° ಟಿಲ್ಟ್ ತೋಜುದುಂಡು. ಒಟ್ಟಾರೆ ಸರ್ಕಾರಿ ಶಾಲೆ / ಸಮುದಾಯ ಭವನ ಆಶ್ರಯೊಗು ಪೋಲೆ!`
+        const msgEn = `LARGE-SCALE LANDSLIDE ALERT (${normalizedNodeId}, ${locality}): Tilt ${tiltDeg}°. Evacuate immediately to Gov School / Community Hall Relief Shelter!`
+        const msgKn = `ಬೃಹತ್ ಭೂಕುಸಿತ ಎಚ್ಚರಿಕೆ (${normalizedNodeId}, ${locality}): ${tiltDeg}° ಟಿಲ್ಟ್ ಪತ್ತೆಯಾಗಿದೆ. ತಕ್ಷಣವೇ ಸರ್ಕಾರಿ ಶಾಲೆ / ಸಮುದಾಯ ಭವನ ಪರಿಹಾರ ಕೇಂದ್ರಕ್ಕೆ ತೆರಳಿ!`
+        const msgHi = `बड़े पैमाने पर भूस्खलन चेतावनी (${normalizedNodeId}, ${locality}): ${tiltDeg}° झुकाव। तुरंत सरकारी स्कूल / सामुदायिक राहत आश्रय की ओर निकलें!`
+        const msgTcy = `ಮಲ್ಲ ಗುಡ್ಡೆ ಜರಿಪು ಎಚ್ಚರಿಕೆ (${normalizedNodeId}, ${locality}): ${tiltDeg}° ಟಿಲ್ಟ್ ತೋಜುದುಂಡು. ಒಟ್ಟಾರೆ ಸರ್ಕಾರಿ ಶಾಲೆ / ಸಮುದಾಯ ಭವನ ಆಶ್ರಯೊಗು ಪೋಲೆ!`
 
         db.prepare(`
           INSERT INTO phone_reminders_and_alerts (
@@ -1077,26 +1190,24 @@ export async function handleApiRequest(req, res) {
         `).run(
           alertId, targetDept, msgEn, msgKn, msgHi, msgTcy,
           JSON.stringify(['SMS / Phone Alert', 'ESP-NOW Mesh', 'In-App Push']),
-          `ESP32-${node_id}`, now,
+          `ESP32-${normalizedNodeId}`, now,
         )
 
-        // 3. Notify ALL registered locality phone numbers (including 7338656151 + added numbers)
         const dispatches = await notifyLocalityPhones(db, {
           deptId: targetDept,
-          nodeId: node_id,
+          nodeId: normalizedNodeId,
           eventType: 'LANDSLIDE_LARGE_SCALE',
           title: `CRITICAL LANDSLIDE · ${locality}`,
-          message: `${msgEn} Coords: ${triggerHouse?.gps_coords || '12.8721° N, 74.8483° E'}`,
+          message: `${msgEn} Coords: ${house?.gps_coords || '12.8591° N, 74.8384° E'}`,
           severity: 'CRITICAL',
         })
 
-        addAuditLog(db, 'LANDSLIDE_LOCALITY_ALERT', node_id, 'esp32', `Large-scale landslide triggered by ${node_id}; notified ${dispatches.length} locality phone(s).`)
-
+        addAuditLog(db, 'LANDSLIDE_LOCALITY_ALERT', normalizedNodeId, 'esp32', `ESP32 triggered landslide; notified ${dispatches.length} phone(s).`)
         broadcastSse('landslide_alert', {
           alert_id: alertId,
-          node_id,
+          node_id: normalizedNodeId,
           dept_id: targetDept,
-          tilt_deg: Number(tilt_deg),
+          tilt_deg: tiltDeg,
           locality,
           dispatches_count: dispatches.length,
           message_en: msgEn,
@@ -1107,46 +1218,58 @@ export async function handleApiRequest(req, res) {
 
         return sendJson(res, 200, {
           ok: true,
-          event_type,
+          node_id: normalizedNodeId,
+          dept_id: targetDept,
+          status: 'LANDSLIDE_ALERT',
           alert_id: alertId,
           notified_count: dispatches.length,
-          dispatches,
-        })
+          received_at: now,
+        }, { openCors: true })
       }
 
-      // Single-node collapse / gas / safe event
-      if (triggerHouse) {
-        const nextStatus = event_type === 'SAFE' ? 'SAFE' : event_type
-        const tel = JSON.stringify({
-          acoustic: { victim: Number(victim_conf), noise: Math.max(0, 1 - Number(victim_conf)), db: event_type === 'SAFE' ? 35 : 78 },
-          seismic: { tilt: Number(tilt_deg), tap: event_type === 'COLLAPSE_ALERT', conf: Number(victim_conf) },
-          gas: Number(gas_ppm),
-          battery: 90,
-          espNowLink: 'LIVE_HARDWARE',
-        })
+      if (house) {
         db.prepare(`
           UPDATE houses_citizens
-          SET sensor_status = ?, telemetry_json = ?, last_rssi_dbm = ?, last_updated_at = ?
+          SET sensor_status = ?, telemetry_json = ?, last_rssi_dbm = ?, last_updated_at = ?${extraGpsSql}
           WHERE house_id = ?
-        `).run(nextStatus, tel, Number(rssi), now, triggerHouse.house_id)
-
-        let dispatches = []
-        if (nextStatus === 'COLLAPSE_ALERT' || nextStatus === 'GAS_ALERT') {
-          dispatches = await notifyLocalityPhones(db, {
-            deptId: targetDept,
-            nodeId: triggerHouse.node_id,
-            eventType: nextStatus,
-            title: `${nextStatus} · ${triggerHouse.node_id}`,
-            message: `ESP32 ${triggerHouse.node_id} (${triggerHouse.address_landmark}): ${nextStatus}. Tilt ${tilt_deg}°, Gas ${gas_ppm} ppm.`,
-            severity: 'CRITICAL',
-          })
-        }
-
-        broadcastSse('esp32_telemetry', { node_id: triggerHouse.node_id, dept_id: targetDept, status: nextStatus }, { deptId: targetDept })
-        return sendJson(res, 200, { ok: true, node_id: triggerHouse.node_id, status: nextStatus, notified_count: dispatches.length, dispatches })
+        `).run(nextStatus, JSON.stringify(telemetryObj), rssi, now, ...extraGpsParams, house.house_id)
       }
 
-      return sendJson(res, 200, { ok: true, event_type, recorded: true })
+      let dispatches = []
+      const shouldNotify =
+        (nextStatus === 'COLLAPSE_ALERT' || nextStatus === 'GAS_ALERT' || nextStatus === 'CITIZEN_SOS') &&
+        (pathname === '/api/esp32/event' || house?.sensor_status !== nextStatus)
+
+      if (shouldNotify) {
+        dispatches = await notifyLocalityPhones(db, {
+          deptId: targetDept,
+          nodeId: normalizedNodeId,
+          eventType: nextStatus,
+          title: `${nextStatus} · ${normalizedNodeId}`,
+          message: `ESP32 ${normalizedNodeId} (${house?.address_landmark || targetDept}): ${nextStatus}. Tilt ${tiltDeg}°, Gas ${gasPpm} ppm.`,
+          severity: 'CRITICAL',
+        })
+      }
+
+      broadcastSse('esp32_telemetry', {
+        node_id: normalizedNodeId,
+        dept_id: targetDept,
+        status: nextStatus,
+        rssi,
+        telemetry: telemetryObj,
+        received_at: now,
+      }, { deptId: targetDept })
+
+      return sendJson(res, 200, {
+        ok: true,
+        node_id: normalizedNodeId,
+        dept_id: targetDept,
+        status: nextStatus,
+        tilt_deg: tiltDeg,
+        gas_ppm: gasPpm,
+        notified_count: dispatches.length,
+        received_at: now,
+      }, { openCors: true })
     }
 
     // 16. Alerts List

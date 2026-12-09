@@ -8,8 +8,9 @@ const RADIUS = 166
 const MAX_RANGE = 300
 
 function polar(node) {
+  if (!node) return { x: C, y: C, r: 0 }
   const rad = ((node.angle ?? 0) * Math.PI) / 180
-  const r = ((node.distance ?? 0) / MAX_RANGE) * RADIUS
+  const r = Math.min(RADIUS - 10, Math.max(12, ((node.distance ?? 0) / MAX_RANGE) * RADIUS))
   return { x: C + r * Math.sin(rad), y: C - r * Math.cos(rad), r }
 }
 
@@ -39,12 +40,13 @@ export default function RadarPanel({
   onToggleAudio,
 }) {
   const t = useT()
-  const selected = nodes.find((node) => node.id === selectedId) ?? nodes[0]
+  const selected = nodes.find((node) => node.id === selectedId) ?? nodes[0] ?? null
   const target = activeNode ?? selected
   const targetPos = polar(target)
   const quality = signalQuality(liveRssi)
   const pct = signalPercent(liveRssi)
-  const rangeFactor = incidentActive ? clamp((target.distance - rescuerDistance) / Math.max(target.distance, 1), 0, 1) : 1
+  const targetDist = target?.distance ?? 100
+  const rangeFactor = incidentActive && target ? clamp((targetDist - rescuerDistance) / Math.max(targetDist, 1), 0, 1) : 1
   const rescuer = {
     x: C + (targetPos.x - C) * rangeFactor,
     y: C + (targetPos.y - C) * rangeFactor,

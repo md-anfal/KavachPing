@@ -32,13 +32,14 @@ export default function Esp32GuideModal({ open, onClose, onTriggered }) {
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:5174'
 
-  const arduinoSnippet = `// ESP32 HTTP Bridge -> KavachPing Backend
+  const arduinoSnippet = `// ESP32 HTTP Bridge -> KavachPing Backend (No API key restrictions!)
+// Over local Wi-Fi, replace localhost with your laptop LAN IP (e.g. http://192.168.1.10:5173)
 HTTPClient http;
-http.begin("${origin}/api/esp32/event");
+http.begin("${origin}/api/esp32/data");
 http.addHeader("Content-Type", "application/json");
-http.addHeader("X-ESP32-Key", "KAVACH-ESP32-SEC04");
 
-String payload = "{\\"node_id\\":\\"NODE-01\\",\\"event_type\\":\\"LANDSLIDE_LARGE_SCALE\\",\\"tilt_deg\\":38.5,\\"rssi\\":-42}";
+// Flexible payload: accepts JSON, form data, or GET query params (?node_id=NODE-0401&tilt=38.5&gas=120)
+String payload = "{\\"node_id\\":\\"NODE-01\\",\\"dept_id\\":\\"FD-SEC-04\\",\\"tilt_deg\\":38.5,\\"gas_ppm\\":140,\\"tap\\":true,\\"rssi\\":-42}";
 int code = http.POST(payload);`
 
   return (

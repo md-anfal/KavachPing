@@ -36,6 +36,6 @@ function kavachPingApiPlugin() {
 
 export default defineConfig({
   plugins: [react(), kavachPingApiPlugin()],
-  server: { host: '127.0.0.1', port: 5173, strictPort: false },
-  preview: { host: '127.0.0.1' },
+  server: { host: '0.0.0.0', port: 5173, strictPort: false },
+  preview: { host: '0.0.0.0' },
 })

@@ -16,6 +16,170 @@ export { hashPassword, verifyPassword }
 const DB_DIR = process.env.VERCEL ? '/tmp' : process.cwd()
 const DB_PATH = join(DB_DIR, 'kavachping.db')
 let dbInstance = null
+let localSnapshotVersion = 0
+let lastSyncCheckAt = 0
+
+const SNAPSHOT_KEY = 'kavachping:db:snapshot:v2'
+
+function getRemoteKvConfig() {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '')
+  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim()
+  if (url && token) return { url, token }
+  return null
+}
+
+export function isRemoteKvEnabled() {
+  return Boolean(getRemoteKvConfig())
+}
+
+export function getPersistenceMode() {
+  if (isRemoteKvEnabled()) return 'vercel-kv-sync'
+  if (process.env.VERCEL) return 'ephemeral-vercel-tmp'
+  return 'local-sqlite'
+}
+
+function exportSnapshotObject(db, version) {
+  return {
+    version,
+    savedAt: new Date().toISOString(),
+    tables: {
+      fire_departments: db.prepare('SELECT * FROM fire_departments').all(),
+      houses_citizens: db.prepare('SELECT * FROM houses_citizens').all(),
+      phone_reminders_and_alerts: db.prepare('SELECT * FROM phone_reminders_and_alerts').all(),
+      locality_recipients: db.prepare('SELECT * FROM locality_recipients').all(),
+      notification_dispatch_log: db.prepare('SELECT * FROM notification_dispatch_log ORDER BY created_at DESC LIMIT 200').all(),
+      esp32_packets: db.prepare('SELECT * FROM esp32_packets ORDER BY received_at DESC LIMIT 200').all(),
+      audit_logs: db.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 200').all(),
+    },
+  }
+}
+
+function applySnapshotObject(db, snapshot) {
+  const t = snapshot?.tables
+  if (!t) return
+  db.exec('BEGIN')
+  try {
+    if (Array.isArray(t.fire_departments) && t.fire_departments.length > 0) {
+      db.prepare('DELETE FROM houses_citizens').run()
+      db.prepare('DELETE FROM fire_departments').run()
+      const insDept = db.prepare(`
+        INSERT INTO fire_departments (dept_id, dept_name, coverage_zone, login_id, password_hash, contact_number, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      for (const r of t.fire_departments) {
+        insDept.run(r.dept_id, r.dept_name, r.coverage_zone, r.login_id, r.password_hash, r.contact_number, r.created_at)
+      }
+    } else {
+      db.prepare('DELETE FROM houses_citizens').run()
+    }
+
+    if (Array.isArray(t.houses_citizens)) {
+      const insHouse = db.prepare(`
+        INSERT INTO houses_citizens (
+          house_id, node_id, head_of_household, phone_number, phone_hash, address_landmark,
+          assigned_fire_dept_id, password_hash, vulnerability_notes, structure_type,
+          occupants_count, sensor_status, last_rssi_dbm, distance_m, angle_deg,
+          gps_coords, telemetry_json, personal_reminder_days, personal_reminder_phone,
+          last_updated_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      for (const r of t.houses_citizens) {
+        insHouse.run(
+          r.house_id, r.node_id, r.head_of_household, r.phone_number, r.phone_hash, r.address_landmark,
+          r.assigned_fire_dept_id, r.password_hash, r.vulnerability_notes, r.structure_type,
+          r.occupants_count, r.sensor_status, r.last_rssi_dbm, r.distance_m, r.angle_deg,
+          r.gps_coords, r.telemetry_json, r.personal_reminder_days, r.personal_reminder_phone,
+          r.last_updated_at, r.created_at,
+        )
+      }
+    }
+
+    const replaceSimple = (table, cols, rows) => {
+      if (!Array.isArray(rows)) return
+      db.prepare(`DELETE FROM ${table}`).run()
+      const stmt = db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+      for (const r of rows) {
+        stmt.run(...cols.map((c) => (r[c] === undefined ? null : r[c])))
+      }
+    }
+
+    replaceSimple(
+      'phone_reminders_and_alerts',
+      ['alert_id', 'target_fire_dept_id', 'target_house_ids', 'alert_type', 'message_en', 'message_kn', 'message_hi', 'message_tcy', 'delivery_channels', 'sent_by_dept', 'created_at', 'acknowledged_by_houses'],
+      t.phone_reminders_and_alerts,
+    )
+    replaceSimple(
+      'locality_recipients',
+      ['recipient_id', 'dept_id', 'label', 'phone_enc', 'phone_masked', 'phone_hash', 'language', 'role_tag', 'active', 'created_at'],
+      t.locality_recipients,
+    )
+    replaceSimple(
+      'notification_dispatch_log',
+      ['dispatch_id', 'event_type', 'dept_id', 'node_id', 'recipient_masked', 'channel', 'provider', 'delivery_status', 'message_preview', 'created_at'],
+      t.notification_dispatch_log,
+    )
+    replaceSimple(
+      'esp32_packets',
+      ['packet_id', 'node_id', 'dept_id', 'event_type', 'rssi_dbm', 'tilt_deg', 'gas_ppm', 'acoustic_db', 'victim_conf', 'battery_pct', 'raw_json', 'received_at'],
+      t.esp32_packets,
+    )
+    replaceSimple(
+      'audit_logs',
+      ['log_id', 'event_type', 'actor_id', 'actor_role', 'details', 'timestamp'],
+      t.audit_logs,
+    )
+
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+}
+
+export async function syncDbBeforeRead(force = false) {
+  const kv = getRemoteKvConfig()
+  if (!kv) return
+  const now = Date.now()
+  if (!force && now - lastSyncCheckAt < 1200) return
+  lastSyncCheckAt = now
+  try {
+    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(SNAPSHOT_KEY)}`, {
+      headers: { Authorization: `Bearer ${kv.token}` },
+    })
+    if (!resp.ok) return
+    const json = await resp.json()
+    if (!json?.result) return
+    const snapshot = typeof json.result === 'string' ? JSON.parse(json.result) : json.result
+    if (snapshot?.version && snapshot.version > localSnapshotVersion) {
+      const db = getDb()
+      applySnapshotObject(db, snapshot)
+      localSnapshotVersion = snapshot.version
+    }
+  } catch {
+    /* ignore transient remote KV read errors and keep serving local SQLite */
+  }
+}
+
+export async function syncDbAfterWrite() {
+  const kv = getRemoteKvConfig()
+  if (!kv) return
+  try {
+    const db = getDb()
+    localSnapshotVersion = Math.max(localSnapshotVersion + 1, Date.now())
+    const snapshot = exportSnapshotObject(db, localSnapshotVersion)
+    await fetch(kv.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['SET', SNAPSHOT_KEY, JSON.stringify(snapshot)]),
+    })
+    lastSyncCheckAt = Date.now()
+  } catch {
+    /* ignore remote KV write failures */
+  }
+}
 
 function getInitialSeedPassword() {
   const envPwd = String(process.env.KAVACHPING_SEED_PASSWORD || '').trim()

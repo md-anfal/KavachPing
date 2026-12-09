@@ -23,6 +23,7 @@ function CardShell({ icon: Icon, title, badge, tone = 'telemetry', children, foo
 
 export default function TelemetryStrip({ node, tick }) {
   const t = useT()
+  if (!node || !node.telemetry) return null
   const status = nodeStatus(node)
   const telemetry = node.telemetry
   const victim = telemetry.acoustic.victim
