@@ -162,7 +162,6 @@ async function notifyLocalityPhones(db, { deptId, nodeId, eventType, title, mess
     }
   }
 
-  const dispatches = []
   const insertDispatch = db.prepare(`
     INSERT INTO notification_dispatch_log (
       dispatch_id, event_type, dept_id, node_id, recipient_masked, channel, provider, delivery_status, message_preview, created_at
@@ -170,40 +169,43 @@ async function notifyLocalityPhones(db, { deptId, nodeId, eventType, title, mess
   `)
 
   const now = new Date().toISOString()
-  for (const entry of recipientMap.values()) {
-    const res = await dispatchPhoneAlert({
-      toPhoneEncryptedOrPlain: entry.phone_enc,
-      title,
-      message,
-      metadata: { deptId, nodeId, eventType, severity },
-    })
+  const entries = Array.from(recipientMap.values())
+  const dispatches = await Promise.all(
+    entries.map(async (entry, idx) => {
+      const res = await dispatchPhoneAlert({
+        toPhoneEncryptedOrPlain: entry.phone_enc,
+        title,
+        message,
+        metadata: { deptId, nodeId, eventType, severity },
+      })
 
-    const dispatchId = `DSP-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`
-    insertDispatch.run(
-      dispatchId,
-      eventType,
-      deptId,
-      nodeId || 'SECTOR',
-      res.recipient_masked || entry.phone_masked,
-      res.channel,
-      res.provider,
-      res.delivery_status,
-      message.slice(0, 220),
-      now,
-    )
+      const dispatchId = `DSP-${Date.now()}-${idx}-${Math.floor(100 + Math.random() * 900)}`
+      insertDispatch.run(
+        dispatchId,
+        eventType,
+        deptId,
+        nodeId || 'SECTOR',
+        res.recipient_masked || entry.phone_masked,
+        res.channel,
+        res.provider,
+        res.delivery_status,
+        message.slice(0, 220),
+        now,
+      )
 
-    dispatches.push({
-      dispatch_id: dispatchId,
-      label: entry.label,
-      recipient_masked: res.recipient_masked || entry.phone_masked,
-      channel: res.channel,
-      provider: res.provider,
-      delivery_status: res.delivery_status,
-      liveDelivered: Boolean(res.liveDelivered),
-      detail: res.detail,
-      created_at: now,
-    })
-  }
+      return {
+        dispatch_id: dispatchId,
+        label: entry.label,
+        recipient_masked: res.recipient_masked || entry.phone_masked,
+        channel: res.channel,
+        provider: res.provider,
+        delivery_status: res.delivery_status,
+        liveDelivered: Boolean(res.liveDelivered),
+        detail: res.detail,
+        created_at: now,
+      }
+    }),
+  )
 
   broadcastSse('phone_dispatch', { deptId, eventType, count: dispatches.length, dispatches }, { deptId })
   return dispatches
@@ -1014,7 +1016,8 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
       return sendJson(res, 200, { logs, providers: getProviderStatus() })
     }
 
-const ALERT_LATCH_HOLD_MS = 15000
+const ALERT_LATCH_HOLD_MS = 4500
+const ALERT_STREAK_HOLD_MS = 2500
 const LANDSLIDE_RENOTIFY_COOLDOWN_MS = 60000
 
 function parseBoolFlag(val) {
@@ -1140,10 +1143,10 @@ function safeJsonParse(raw, fallback = {}) {
         nextAlertAt = prevTelemetry.lastAlertAt || house?.last_updated_at || now
         nextCalmStreak = prevCalmStreak + 1
       } else if (prevStatus === 'COLLAPSE_ALERT' || prevStatus === 'GAS_ALERT') {
-        // Anti-flicker latch: ignore transient 1-4s calm drops between alert packets; require >=15s & 2+ consecutive calm readings
+        // Anti-flicker latch: block 1-2s transient calm dips, recover smoothly within ~3-4.5s of genuine return to safe
         const elapsed = Number.isFinite(prevAlertAtMs) ? (nowMs - prevAlertAtMs) : 0
         const nextStreak = prevCalmStreak + 1
-        if (elapsed >= ALERT_LATCH_HOLD_MS && nextStreak >= 2) {
+        if (elapsed >= ALERT_LATCH_HOLD_MS || (elapsed >= ALERT_STREAK_HOLD_MS && nextStreak >= 2)) {
           nextStatus = 'SAFE'
           nextAlertAt = null
           nextCalmStreak = 0
@@ -1337,6 +1340,16 @@ function safeJsonParse(raw, fallback = {}) {
         `).run(nextStatus, JSON.stringify(telemetryObj), rssi, now, ...extraGpsParams, house.house_id)
       }
 
+      // Emit real-time UI update BEFORE awaiting external SMS/push dispatches
+      broadcastSse('esp32_telemetry', {
+        node_id: normalizedNodeId,
+        dept_id: targetDept,
+        status: nextStatus,
+        rssi,
+        telemetry: telemetryObj,
+        received_at: now,
+      }, { deptId: targetDept })
+
       let dispatches = []
       const shouldNotify =
         (nextStatus === 'COLLAPSE_ALERT' || nextStatus === 'GAS_ALERT' || nextStatus === 'CITIZEN_SOS') &&
@@ -1352,15 +1365,6 @@ function safeJsonParse(raw, fallback = {}) {
           severity: 'CRITICAL',
         })
       }
-
-      broadcastSse('esp32_telemetry', {
-        node_id: normalizedNodeId,
-        dept_id: targetDept,
-        status: nextStatus,
-        rssi,
-        telemetry: telemetryObj,
-        received_at: now,
-      }, { deptId: targetDept })
 
       return sendJson(res, 200, {
         ok: true,

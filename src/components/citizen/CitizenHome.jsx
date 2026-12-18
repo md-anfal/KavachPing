@@ -34,8 +34,11 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
   const [reminderPhone, setReminderPhone] = useState('')
   const [savedNotice, setSavedNotice] = useState(false)
   const fetchSeqRef = useRef(0)
+  const inFlightRef = useRef(false)
 
-  const refreshHouseData = useCallback(async () => {
+  const refreshHouseData = useCallback(async ({ force = false } = {}) => {
+    if (!force && inFlightRef.current) return
+    inFlightRef.current = true
     const reqSeq = ++fetchSeqRef.current
     try {
       const res = await api.getHouse(houseId)
@@ -49,6 +52,8 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
       if (alertRes?.alerts) setAlerts(alertRes.alerts)
     } catch {
       /* background sync resilient */
+    } finally {
+      if (reqSeq === fetchSeqRef.current) inFlightRef.current = false
     }
   }, [houseId, profile.assigned_fire_dept_id])
 
@@ -100,7 +105,7 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
         refreshHouseData()
       },
     })
-    const interval = setInterval(refreshHouseData, 6000)
+    const interval = setInterval(() => refreshHouseData(), 1500)
     return () => {
       unsub()
       clearInterval(interval)

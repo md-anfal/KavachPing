@@ -124,6 +124,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
     try {
       const resp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
         method: 'POST',
+        signal: AbortSignal.timeout(2500),
         headers: {
           authorization: process.env.FAST2SMS_API_KEY,
           'Content-Type': 'application/json',
@@ -160,6 +161,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
       })
       const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
         method: 'POST',
+        signal: AbortSignal.timeout(2500),
         headers: {
           Authorization: `Basic ${auth}`,
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -183,6 +185,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
     try {
       const resp = await fetch(`https://ntfy.sh/${encodeURIComponent(process.env.NTFY_TOPIC)}`, {
         method: 'POST',
+        signal: AbortSignal.timeout(2500),
         headers: {
           Title: title.slice(0, 120),
           Priority: metadata.severity === 'CRITICAL' ? 'urgent' : 'high',
@@ -206,6 +209,7 @@ export async function dispatchPhoneAlert({ toPhoneEncryptedOrPlain, title, messa
     try {
       const resp = await fetch(process.env.ALERT_WEBHOOK_URL, {
         method: 'POST',
+        signal: AbortSignal.timeout(2500),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           to: phoneE164,

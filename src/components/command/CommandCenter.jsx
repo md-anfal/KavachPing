@@ -102,6 +102,7 @@ export default function CommandCenter({
   const selectedIdRef = useRef(selectedId)
   selectedIdRef.current = selectedId
   const fetchSeqRef = useRef(0)
+  const inFlightRef = useRef(false)
 
   const notify = useCallback((message, tone = 'info', title = 'STATION ALERT') => {
     setToast({ id: Date.now(), message, tone, title })
@@ -130,7 +131,9 @@ export default function CommandCenter({
     )
   }, [])
 
-  const loadDeptHouses = useCallback(async () => {
+  const loadDeptHouses = useCallback(async ({ force = false } = {}) => {
+    if (!force && inFlightRef.current) return
+    inFlightRef.current = true
     const reqSeq = ++fetchSeqRef.current
     try {
       const res = await api.getHouses({ dept_id: deptId })
@@ -144,6 +147,8 @@ export default function CommandCenter({
       }
     } catch {
       /* fallback retained */
+    } finally {
+      if (reqSeq === fetchSeqRef.current) inFlightRef.current = false
     }
   }, [deptId])
 
@@ -191,7 +196,7 @@ export default function CommandCenter({
       },
       phone_dispatch: () => setPhoneRefreshKey((k) => k + 1),
     })
-    const interval = setInterval(loadDeptHouses, 5000)
+    const interval = setInterval(() => loadDeptHouses(), 1500)
     return () => {
       unsub()
       clearInterval(interval)
