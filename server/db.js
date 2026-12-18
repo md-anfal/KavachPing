@@ -149,7 +149,7 @@ export async function syncDbBeforeRead(force = false) {
   const store = getRemoteStoreConfig()
   if (!store) return
   const now = Date.now()
-  if (!force && now - lastSyncCheckAt < 1200) return
+  if (!force && now - lastSyncCheckAt < 200) return
   lastSyncCheckAt = now
   try {
     let snapshot = null

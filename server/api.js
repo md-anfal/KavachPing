@@ -1014,6 +1014,29 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
       return sendJson(res, 200, { logs, providers: getProviderStatus() })
     }
 
+const ALERT_LATCH_HOLD_MS = 15000
+const LANDSLIDE_RENOTIFY_COOLDOWN_MS = 60000
+
+function parseBoolFlag(val) {
+  if (val === true || val === 1) return true
+  const s = String(val ?? '').trim().toLowerCase()
+  return s === 'true' || s === '1' || s === 'yes' || s === 'on' || s === 'high'
+}
+
+function parseFiniteNum(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback
+  const num = Number(val)
+  return Number.isFinite(num) ? num : fallback
+}
+
+function safeJsonParse(raw, fallback = {}) {
+  try {
+    return raw ? JSON.parse(raw) : fallback
+  } catch {
+    return fallback
+  }
+}
+
     // 14 & 15. OPEN, UNRESTRICTED ESP32 HARDWARE INGESTION (Accepts JSON, Form, or Query Params over POST or GET)
     if (pathname === '/api/esp32/logs' && method === 'GET') {
       const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 15)))
@@ -1045,40 +1068,90 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
         .prepare('SELECT * FROM houses_citizens WHERE node_id = ? OR house_id = ?')
         .get(normalizedNodeId, rawNode)
 
-      const fallbackDept = db.prepare('SELECT dept_id FROM fire_departments WHERE dept_id = ?').get(resolvedDeptInput)
-        ? resolvedDeptInput
-        : 'FD-SEC-04'
+      const deptRow = resolvedDeptInput
+        ? db.prepare('SELECT dept_id FROM fire_departments WHERE dept_id = ? OR UPPER(login_id) = ?').get(resolvedDeptInput, resolvedDeptInput)
+        : null
+      const fallbackDept = deptRow?.dept_id || 'FD-SEC-04'
       const targetDept = house?.assigned_fire_dept_id || fallbackDept
-      const now = new Date().toISOString()
+      const nowMs = Date.now()
+      const now = new Date(nowMs).toISOString()
 
-      const tiltDeg = Number(body.tilt_deg ?? body.tilt ?? body.angle ?? body.pitch ?? body.imu_tilt ?? 1.5) || 0
-      const gasPpm = Number(body.gas_ppm ?? body.gas ?? body.mq2 ?? body.ppm ?? body.smoke ?? 110) || 0
-      const rssi = Number(body.rssi ?? body.rssi_dbm ?? body.wifi_rssi ?? -56) || -56
-      const battery = Math.max(0, Math.min(100, Number(body.battery ?? body.battery_pct ?? body.batt ?? 92) || 92))
-      const rawTap = body.tap ?? body.knock ?? body.victim_tap ?? body.impact ?? false
-      const isTap = rawTap === true || rawTap === 1 || String(rawTap).toLowerCase() === 'true' || String(rawTap) === '1'
-      const acousticDb = Number(body.acoustic_db ?? body.db ?? body.sound ?? body.mic ?? (isTap ? 82 : 36)) || 36
-      const victimConf = Number(body.victim_conf ?? body.confidence ?? body.conf ?? body.ai_conf ?? (isTap ? 0.94 : 0.04)) || 0
+      const tiltDeg = parseFiniteNum(body.tilt_deg ?? body.tilt ?? body.angle ?? body.pitch ?? body.imu_tilt, 1.5)
+      const gasPpm = parseFiniteNum(body.gas_ppm ?? body.gas ?? body.mq2 ?? body.ppm ?? body.smoke, 110)
+      const rssi = Math.round(parseFiniteNum(body.rssi ?? body.rssi_dbm ?? body.wifi_rssi, -56))
+      const battery = Math.max(0, Math.min(100, Math.round(parseFiniteNum(body.battery ?? body.battery_pct ?? body.batt, 92))))
+      const isTap = parseBoolFlag(body.tap ?? body.knock ?? body.victim_tap ?? body.impact)
+      const acousticDb = parseFiniteNum(body.acoustic_db ?? body.db ?? body.sound ?? body.mic, isTap ? 82 : 36)
+      const victimConf = parseFiniteNum(body.victim_conf ?? body.confidence ?? body.conf ?? body.ai_conf, isTap ? 0.94 : 0.04)
+
+      const isSosFlag = parseBoolFlag(body.sos ?? body.emergency ?? body.red_alert ?? body.panic)
+      const isLandslideFlag = parseBoolFlag(body.landslide ?? body.landslide_alert)
+      const isCollapseFlag = parseBoolFlag(body.collapse ?? body.collapse_alert)
+      const isGasFlag = parseBoolFlag(body.gas_alert ?? body.smoke_alert ?? body.fire)
+      const isResetFlag = parseBoolFlag(body.reset ?? body.clear)
 
       const rawEvent = String(
-        body.event_type ?? body.event ?? body.status ?? body.alert ?? (body.sos ? 'CITIZEN_SOS' : ''),
+        body.event_type ?? body.event ?? body.status ?? body.alert ?? '',
       ).trim().toUpperCase()
 
+      const explicitSafeSet = new Set(['SAFE', 'OK', 'NORMAL', 'CLEAR', 'CLEARED', 'RESET', 'IDLE', 'NONE'])
+      const explicitLandslideSet = new Set(['LANDSLIDE_LARGE_SCALE', 'LANDSLIDE', 'LANDSLIDE_ALERT', 'LANDSLIDE_WARNING'])
+      const explicitCollapseSet = new Set(['COLLAPSE_ALERT', 'COLLAPSE', 'IMPACT', 'SEISMIC', 'TILT_ALERT', 'TAP_ALERT'])
+      const explicitGasSet = new Set(['GAS_ALERT', 'GAS', 'SMOKE', 'FIRE', 'LPG'])
+      const explicitSosSet = new Set(['CITIZEN_SOS', 'SOS', 'SOS_ALERT', 'SOS_ACTIVE', 'SOS_MODE', 'EMERGENCY', 'PANIC', 'RED', 'RED_ALERT', 'ALERT', 'DANGER'])
+
+      const explicitClear = isResetFlag || (Boolean(rawEvent) && explicitSafeSet.has(rawEvent))
+      let detectedAlert = null
+
+      if (isLandslideFlag || explicitLandslideSet.has(rawEvent)) {
+        detectedAlert = 'LANDSLIDE_LARGE_SCALE'
+      } else if (isSosFlag || explicitSosSet.has(rawEvent)) {
+        detectedAlert = 'CITIZEN_SOS'
+      } else if (isCollapseFlag || explicitCollapseSet.has(rawEvent)) {
+        detectedAlert = 'COLLAPSE_ALERT'
+      } else if (isGasFlag || explicitGasSet.has(rawEvent)) {
+        detectedAlert = 'GAS_ALERT'
+      } else if (!explicitClear && (tiltDeg >= 28 || isTap)) {
+        detectedAlert = 'COLLAPSE_ALERT'
+      } else if (!explicitClear && gasPpm >= 450) {
+        detectedAlert = 'GAS_ALERT'
+      }
+
+      const prevStatus = house?.sensor_status || 'SAFE'
+      const prevTelemetry = safeJsonParse(house?.telemetry_json, {})
+      const prevAlertAtMs = prevTelemetry.lastAlertAt ? Date.parse(prevTelemetry.lastAlertAt) : (house?.last_updated_at ? Date.parse(house.last_updated_at) : 0)
+      const prevCalmStreak = Number(prevTelemetry.calmStreak) || 0
+
       let nextStatus = 'SAFE'
-      if (rawEvent === 'LANDSLIDE_LARGE_SCALE' || rawEvent === 'LANDSLIDE') {
-        nextStatus = 'LANDSLIDE_LARGE_SCALE'
-      } else if (rawEvent === 'COLLAPSE_ALERT' || rawEvent === 'COLLAPSE') {
-        nextStatus = 'COLLAPSE_ALERT'
-      } else if (rawEvent === 'GAS_ALERT' || rawEvent === 'GAS' || rawEvent === 'SMOKE') {
-        nextStatus = 'GAS_ALERT'
-      } else if (rawEvent === 'CITIZEN_SOS' || rawEvent === 'SOS') {
-        nextStatus = 'CITIZEN_SOS'
-      } else if (rawEvent === 'SAFE' || rawEvent === 'OK' || rawEvent === 'NORMAL') {
+      let nextAlertAt = null
+      let nextCalmStreak = 0
+
+      if (detectedAlert) {
+        nextStatus = detectedAlert
+        nextAlertAt = now
+        nextCalmStreak = 0
+      } else if (explicitClear) {
         nextStatus = 'SAFE'
-      } else if (tiltDeg >= 28 || isTap) {
-        nextStatus = 'COLLAPSE_ALERT'
-      } else if (gasPpm >= 450) {
-        nextStatus = 'GAS_ALERT'
+        nextAlertAt = null
+        nextCalmStreak = 0
+      } else if (prevStatus === 'CITIZEN_SOS' || prevStatus === 'LANDSLIDE_ALERT' || prevStatus === 'RESCUE_DISPATCHED') {
+        // Never allow routine sensor heartbeats without explicit SAFE/RESET to erase active SOS, Landslide, or Rescue lock
+        nextStatus = prevStatus
+        nextAlertAt = prevTelemetry.lastAlertAt || house?.last_updated_at || now
+        nextCalmStreak = prevCalmStreak + 1
+      } else if (prevStatus === 'COLLAPSE_ALERT' || prevStatus === 'GAS_ALERT') {
+        // Anti-flicker latch: ignore transient 1-4s calm drops between alert packets; require >=15s & 2+ consecutive calm readings
+        const elapsed = Number.isFinite(prevAlertAtMs) ? (nowMs - prevAlertAtMs) : 0
+        const nextStreak = prevCalmStreak + 1
+        if (elapsed >= ALERT_LATCH_HOLD_MS && nextStreak >= 2) {
+          nextStatus = 'SAFE'
+          nextAlertAt = null
+          nextCalmStreak = 0
+        } else {
+          nextStatus = prevStatus
+          nextAlertAt = prevTelemetry.lastAlertAt || house?.last_updated_at || now
+          nextCalmStreak = nextStreak
+        }
       }
 
       const telemetryObj = {
@@ -1087,6 +1160,7 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
         gas: gasPpm,
         battery,
         espNowLink: 'LIVE_HARDWARE',
+        ...(nextAlertAt ? { lastAlertAt: nextAlertAt, calmStreak: nextCalmStreak } : {}),
       }
 
       // Auto-register previously unseen hardware node into target fire sector so FIRE-04 receives it immediately
@@ -1162,6 +1236,14 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
 
       if (nextStatus === 'LANDSLIDE_LARGE_SCALE') {
         const locality = String(body.locality || house?.address_landmark || `Sector ${extractSectorCode(targetDept)}`)
+        const latestLs = db.prepare(`
+          SELECT alert_id, created_at FROM phone_reminders_and_alerts
+          WHERE target_fire_dept_id = ? AND alert_type = 'LANDSLIDE_EVACUATION'
+          ORDER BY created_at DESC LIMIT 1
+        `).get(targetDept)
+        const latestLsMs = latestLs?.created_at ? Date.parse(latestLs.created_at) : 0
+        const alreadyActiveLandslide = prevStatus === 'LANDSLIDE_ALERT' && Number.isFinite(latestLsMs) && (nowMs - latestLsMs < LANDSLIDE_RENOTIFY_COOLDOWN_MS)
+
         db.prepare(`
           UPDATE houses_citizens
           SET sensor_status = 'LANDSLIDE_ALERT', last_updated_at = ?
@@ -1174,6 +1256,26 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
             SET telemetry_json = ?, last_rssi_dbm = ?${extraGpsSql}
             WHERE house_id = ?
           `).run(JSON.stringify({ ...telemetryObj, espNowLink: 'LANDSLIDE_LOCK' }), rssi, ...extraGpsParams, house.house_id)
+        }
+
+        if (alreadyActiveLandslide) {
+          broadcastSse('esp32_telemetry', {
+            node_id: normalizedNodeId,
+            dept_id: targetDept,
+            status: 'LANDSLIDE_ALERT',
+            rssi,
+            telemetry: telemetryObj,
+            received_at: now,
+          }, { deptId: targetDept })
+          return sendJson(res, 200, {
+            ok: true,
+            node_id: normalizedNodeId,
+            dept_id: targetDept,
+            status: 'LANDSLIDE_ALERT',
+            alert_id: latestLs.alert_id,
+            notified_count: 0,
+            received_at: now,
+          }, { openCors: true })
         }
 
         const alertId = `ALR-LS-${Date.now()}`

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   Bell,
@@ -33,15 +33,19 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
   const [reminderDays, setReminderDays] = useState(profile.personal_reminder_days || 15)
   const [reminderPhone, setReminderPhone] = useState('')
   const [savedNotice, setSavedNotice] = useState(false)
+  const fetchSeqRef = useRef(0)
 
   const refreshHouseData = useCallback(async () => {
+    const reqSeq = ++fetchSeqRef.current
     try {
       const res = await api.getHouse(houseId)
+      if (reqSeq !== fetchSeqRef.current) return
       if (res?.house) setHouseState((prev) => ({ ...prev, ...res.house }))
       const alertRes = await api.getAlerts({
         house_id: houseId,
         dept_id: profile.assigned_fire_dept_id,
       })
+      if (reqSeq !== fetchSeqRef.current) return
       if (alertRes?.alerts) setAlerts(alertRes.alerts)
     } catch {
       /* background sync resilient */
@@ -64,19 +68,37 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
     }
     const unsub = subscribeStream(profile.assigned_fire_dept_id, {
       landslide_alert: (evt) => {
+        fetchSeqRef.current += 1
+        setHouseState((prev) => ({ ...prev, sensor_status: 'LANDSLIDE_ALERT' }))
         ensureAudio()
         playAlarm('collapse')
         notifyBrowser('KavachPing Landslide Alert', evt.message_en || 'Evacuate immediately to nearest shelter.')
         refreshHouseData()
       },
-      house_status: () => refreshHouseData(),
+      house_status: (evt) => {
+        if (evt.house_id === houseId || evt.node_id === profile.node_id) {
+          fetchSeqRef.current += 1
+          setHouseState((prev) => ({ ...prev, sensor_status: evt.status || prev.sensor_status }))
+        }
+        refreshHouseData()
+      },
       alert_broadcast: (evt) => {
         ensureAudio()
         playBroadcast()
         notifyBrowser('KavachPing Advisory', evt.message_en || 'New emergency advisory received.')
         refreshHouseData()
       },
-      esp32_telemetry: () => refreshHouseData(),
+      esp32_telemetry: (evt) => {
+        if (evt.node_id === profile.node_id || evt.node_id === houseId) {
+          fetchSeqRef.current += 1
+          setHouseState((prev) => ({
+            ...prev,
+            sensor_status: evt.status || prev.sensor_status,
+            telemetry: evt.telemetry ? { ...prev.telemetry, ...evt.telemetry } : prev.telemetry,
+          }))
+        }
+        refreshHouseData()
+      },
     })
     const interval = setInterval(refreshHouseData, 6000)
     return () => {

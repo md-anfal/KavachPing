@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Info, Send, Trash2, X } from 'lucide-react'
 import MissionHeader from './MissionHeader'
 import NodeRail from './NodeRail'
@@ -99,31 +99,67 @@ export default function CommandCenter({
   const [editingHouse, setEditingHouse] = useState(null)
   const [deletingHouse, setDeletingHouse] = useState(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
+  const fetchSeqRef = useRef(0)
 
   const notify = useCallback((message, tone = 'info', title = 'STATION ALERT') => {
     setToast({ id: Date.now(), message, tone, title })
   }, [])
 
+  const applyNodePatch = useCallback((nodeId, nextStatus, telemetryPatch = null, rssi = null) => {
+    if (!nodeId || !nextStatus) return
+    setNodes((prev) =>
+      prev.map((node) => {
+        if (node.id !== nodeId && node.house_id !== nodeId) return node
+        return {
+          ...node,
+          sensor_status: nextStatus,
+          hazard:
+            nextStatus === 'COLLAPSE_ALERT' || nextStatus === 'CITIZEN_SOS' || nextStatus === 'LANDSLIDE_ALERT'
+              ? 'collapse'
+              : nextStatus === 'GAS_ALERT'
+              ? 'gas'
+              : 'none',
+          locked: nextStatus === 'RESCUE_DISPATCHED',
+          alerted: nextStatus === 'LANDSLIDE_ALERT',
+          baseRssi: Number.isFinite(Number(rssi)) ? Number(rssi) : node.baseRssi,
+          telemetry: telemetryPatch ? { ...node.telemetry, ...telemetryPatch } : node.telemetry,
+        }
+      }),
+    )
+  }, [])
+
   const loadDeptHouses = useCallback(async () => {
+    const reqSeq = ++fetchSeqRef.current
     try {
       const res = await api.getHouses({ dept_id: deptId })
+      if (reqSeq !== fetchSeqRef.current) return
       if (Array.isArray(res?.houses)) {
         const mapped = res.houses.map(mapHouseToNode)
         setNodes(mapped)
-        if (mapped.length > 0 && !mapped.some((m) => m.id === selectedId)) {
+        if (mapped.length > 0 && !mapped.some((m) => m.id === selectedIdRef.current)) {
           setSelectedId(mapped[0].id)
         }
       }
     } catch {
       /* fallback retained */
     }
-  }, [deptId, selectedId])
+  }, [deptId])
 
   useEffect(() => {
     loadDeptHouses()
     const unsub = subscribeStream(deptId, {
-      esp32_telemetry: () => loadDeptHouses(),
-      house_status: () => loadDeptHouses(),
+      esp32_telemetry: (evt) => {
+        fetchSeqRef.current += 1
+        applyNodePatch(evt.node_id, evt.status, evt.telemetry, evt.rssi)
+        loadDeptHouses()
+      },
+      house_status: (evt) => {
+        fetchSeqRef.current += 1
+        applyNodePatch(evt.house_id || evt.node_id, evt.status)
+        loadDeptHouses()
+      },
       house_registered: (evt) => {
         playAcknowledge()
         notify(
@@ -143,6 +179,7 @@ export default function CommandCenter({
         setPhoneRefreshKey((k) => k + 1)
       },
       landslide_alert: (evt) => {
+        fetchSeqRef.current += 1
         playAlarm('collapse')
         notify(
           `ESP32 Large-Scale Landslide (${evt.node_id}): Notified ${evt.dispatches_count} locality phone(s)!`,
@@ -159,7 +196,7 @@ export default function CommandCenter({
       unsub()
       clearInterval(interval)
     }
-  }, [deptId, loadDeptHouses, notify])
+  }, [deptId, loadDeptHouses, applyNodePatch, notify])
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? nodes[0]
   const activeNode = useMemo(() => {
