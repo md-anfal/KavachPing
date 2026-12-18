@@ -450,6 +450,8 @@ function seedInitialData(db) {
 
   const countHouses = db.prepare('SELECT COUNT(*) as count FROM houses_citizens').get().count
   if (countHouses === 0) {
+    // Fixed historical timestamp so cold serverless containers never look newer than live ESP32 updates
+    const seedEpoch = '2026-01-01T00:00:00.000Z'
     const insertHouse = db.prepare(`
       INSERT INTO houses_citizens (
         house_id, node_id, head_of_household, phone_number, phone_hash, address_landmark,
@@ -526,7 +528,7 @@ function seedInitialData(db) {
       insertHouse.run(
         houseId, nodeId, name, encryptPII(phone), blindIndex(phone), addr, deptId,
         hashPassword(pwd), notes, struct, occ, 'SAFE', rssi, dist, angle, gps, tel,
-        15, encryptPII(phone), now, now,
+        15, encryptPII(phone), seedEpoch, seedEpoch,
       )
     }
   }

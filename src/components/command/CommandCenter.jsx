@@ -62,6 +62,8 @@ function mapHouseToNode(house) {
       seismic: house.telemetry?.seismic || { tilt: 1.5, tap: false, conf: 0.05 },
       gas: house.telemetry?.gas || 110,
     },
+    last_updated_at: house.last_updated_at || house.created_at || '',
+    lastUpdatedMs: Date.parse(house.last_updated_at || house.created_at || '') || 0,
   }
 }
 
@@ -108,11 +110,13 @@ export default function CommandCenter({
     setToast({ id: Date.now(), message, tone, title })
   }, [])
 
-  const applyNodePatch = useCallback((nodeId, nextStatus, telemetryPatch = null, rssi = null) => {
+  const applyNodePatch = useCallback((nodeId, nextStatus, telemetryPatch = null, rssi = null, eventTimeIso = null) => {
     if (!nodeId || !nextStatus) return
+    const eventMs = (eventTimeIso ? Date.parse(eventTimeIso) : NaN) || Date.now()
     setNodes((prev) =>
       prev.map((node) => {
         if (node.id !== nodeId && node.house_id !== nodeId) return node
+        if ((node.lastUpdatedMs || 0) > eventMs) return node
         return {
           ...node,
           sensor_status: nextStatus,
@@ -126,6 +130,8 @@ export default function CommandCenter({
           alerted: nextStatus === 'LANDSLIDE_ALERT',
           baseRssi: Number.isFinite(Number(rssi)) ? Number(rssi) : node.baseRssi,
           telemetry: telemetryPatch ? { ...node.telemetry, ...telemetryPatch } : node.telemetry,
+          last_updated_at: eventTimeIso || new Date(eventMs).toISOString(),
+          lastUpdatedMs: eventMs,
         }
       }),
     )
@@ -140,7 +146,17 @@ export default function CommandCenter({
       if (reqSeq !== fetchSeqRef.current) return
       if (Array.isArray(res?.houses)) {
         const mapped = res.houses.map(mapHouseToNode)
-        setNodes(mapped)
+        // Monotonic merge: never let an older stale container response overwrite a newer state on a house
+        setNodes((prev) => {
+          const prevByKey = new Map(prev.map((n) => [n.house_id || n.id, n]))
+          return mapped.map((incoming) => {
+            const existing = prevByKey.get(incoming.house_id || incoming.id) || prev.find((n) => n.id === incoming.id)
+            if (existing && (existing.lastUpdatedMs || 0) > incoming.lastUpdatedMs) {
+              return existing
+            }
+            return incoming
+          })
+        })
         if (mapped.length > 0 && !mapped.some((m) => m.id === selectedIdRef.current)) {
           setSelectedId(mapped[0].id)
         }
@@ -153,17 +169,17 @@ export default function CommandCenter({
   }, [deptId])
 
   useEffect(() => {
-    loadDeptHouses()
+    loadDeptHouses({ force: true })
     const unsub = subscribeStream(deptId, {
       esp32_telemetry: (evt) => {
         fetchSeqRef.current += 1
-        applyNodePatch(evt.node_id, evt.status, evt.telemetry, evt.rssi)
-        loadDeptHouses()
+        applyNodePatch(evt.node_id, evt.status, evt.telemetry, evt.rssi, evt.received_at)
+        loadDeptHouses({ force: true })
       },
       house_status: (evt) => {
         fetchSeqRef.current += 1
-        applyNodePatch(evt.house_id || evt.node_id, evt.status)
-        loadDeptHouses()
+        applyNodePatch(evt.house_id || evt.node_id, evt.status, null, null, evt.updated_at)
+        loadDeptHouses({ force: true })
       },
       house_registered: (evt) => {
         playAcknowledge()
@@ -297,21 +313,43 @@ export default function CommandCenter({
 
   const resetAll = async () => {
     playAcknowledge()
+    const resetMs = Date.now()
+    const resetIso = new Date(resetMs).toISOString()
     notify('All covered houses reset to SAFE in encrypted SQLite database.', 'safe', 'SYSTEM RESET')
-    for (const node of nodes) {
-      await api.updateHouseStatus(node.house_id || node.id, {
-        status: 'SAFE',
+    fetchSeqRef.current += 1
+    setNodes((prev) =>
+      prev.map((node) => ({
+        ...node,
+        sensor_status: 'SAFE',
+        hazard: 'none',
+        locked: false,
+        alerted: false,
+        last_updated_at: resetIso,
+        lastUpdatedMs: resetMs,
         telemetry: {
           acoustic: { victim: 0.03, noise: 0.97, db: 35 },
           seismic: { tilt: 1.5, tap: false, conf: 0.04 },
           gas: 110,
           battery: node.battery || 92,
         },
-        actor_id: session?.login_id || 'FIRE-COMMAND',
-        actor_role: 'officer',
-      })
-    }
-    loadDeptHouses()
+      })),
+    )
+    await Promise.all(
+      nodes.map((node) =>
+        api.updateHouseStatus(node.house_id || node.id, {
+          status: 'SAFE',
+          telemetry: {
+            acoustic: { victim: 0.03, noise: 0.97, db: 35 },
+            seismic: { tilt: 1.5, tap: false, conf: 0.04 },
+            gas: 110,
+            battery: node.battery || 92,
+          },
+          actor_id: session?.login_id || 'FIRE-COMMAND',
+          actor_role: 'officer',
+        }),
+      ),
+    )
+    loadDeptHouses({ force: true })
   }
 
   const handleDispatch = async () => {
@@ -384,7 +422,9 @@ export default function CommandCenter({
       const res = await api.deleteHouse(targetId)
       notify(`Deleted ${res.node_id || deletingHouse.id} (${deletingHouse.head_of_household || deletingHouse.name}) from ${deptId}.`, 'warn', 'HOUSE DELETED')
       setDeletingHouse(null)
-      await loadDeptHouses()
+      fetchSeqRef.current += 1
+      setNodes((prev) => prev.filter((n) => n.house_id !== targetId && n.id !== targetId))
+      await loadDeptHouses({ force: true })
       setPhoneRefreshKey((k) => k + 1)
     } catch (err) {
       notify(err.message, 'critical', 'DELETE ERROR')

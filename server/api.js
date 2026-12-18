@@ -867,6 +867,7 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
       `).run(newStatus, newTelemetry, newRssi, now, existing.house_id)
 
       addAuditLog(db, 'STATUS_CHANGE', actor_id || existing.house_id, actor_role || auth?.role || 'system', `${existing.house_id} -> ${newStatus}`)
+      broadcastSse('house_status', { house_id: existing.house_id, node_id: existing.node_id, status: newStatus, updated_at: now }, { deptId: existing.assigned_fire_dept_id })
 
       let dispatches = []
       if (newStatus === 'CITIZEN_SOS') {
@@ -880,9 +881,7 @@ async function routeApiRequest(req, res, db, url, pathname, method, openCors) {
         })
       }
 
-      broadcastSse('house_status', { house_id: existing.house_id, node_id: existing.node_id, status: newStatus }, { deptId: existing.assigned_fire_dept_id })
-
-      return sendJson(res, 200, { ok: true, house_id: existing.house_id, status: newStatus, dispatches })
+      return sendJson(res, 200, { ok: true, house_id: existing.house_id, status: newStatus, updated_at: now, dispatches })
     }
 
     // 11. Citizen Personal Reminder Settings (Encrypted Phone Storage)
@@ -1315,6 +1314,7 @@ function safeJsonParse(raw, fallback = {}) {
           tilt_deg: tiltDeg,
           locality,
           dispatches_count: dispatches.length,
+          received_at: now,
           message_en: msgEn,
           message_kn: msgKn,
           message_hi: msgHi,

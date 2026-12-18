@@ -43,7 +43,14 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
     try {
       const res = await api.getHouse(houseId)
       if (reqSeq !== fetchSeqRef.current) return
-      if (res?.house) setHouseState((prev) => ({ ...prev, ...res.house }))
+      if (res?.house) {
+        const incomingMs = Date.parse(res.house.last_updated_at || res.house.created_at || '') || 0
+        setHouseState((prev) => {
+          const prevMs = Date.parse(prev.last_updated_at || prev.created_at || '') || 0
+          if (prevMs > incomingMs) return prev
+          return { ...prev, ...res.house }
+        })
+      }
       const alertRes = await api.getAlerts({
         house_id: houseId,
         dept_id: profile.assigned_fire_dept_id,
@@ -74,35 +81,51 @@ export default function CitizenHome({ profile, onSwitch, onOpenSetup }) {
     const unsub = subscribeStream(profile.assigned_fire_dept_id, {
       landslide_alert: (evt) => {
         fetchSeqRef.current += 1
-        setHouseState((prev) => ({ ...prev, sensor_status: 'LANDSLIDE_ALERT' }))
+        const evtMs = (evt.received_at ? Date.parse(evt.received_at) : NaN) || Date.now()
+        setHouseState((prev) => {
+          const prevMs = Date.parse(prev.last_updated_at || prev.created_at || '') || 0
+          if (prevMs > evtMs) return prev
+          return { ...prev, sensor_status: 'LANDSLIDE_ALERT', last_updated_at: evt.received_at || new Date(evtMs).toISOString() }
+        })
         ensureAudio()
         playAlarm('collapse')
         notifyBrowser('KavachPing Landslide Alert', evt.message_en || 'Evacuate immediately to nearest shelter.')
-        refreshHouseData()
+        refreshHouseData({ force: true })
       },
       house_status: (evt) => {
         if (evt.house_id === houseId || evt.node_id === profile.node_id) {
           fetchSeqRef.current += 1
-          setHouseState((prev) => ({ ...prev, sensor_status: evt.status || prev.sensor_status }))
+          const evtMs = (evt.updated_at ? Date.parse(evt.updated_at) : NaN) || Date.now()
+          setHouseState((prev) => {
+            const prevMs = Date.parse(prev.last_updated_at || prev.created_at || '') || 0
+            if (prevMs > evtMs) return prev
+            return { ...prev, sensor_status: evt.status || prev.sensor_status, last_updated_at: evt.updated_at || new Date(evtMs).toISOString() }
+          })
         }
-        refreshHouseData()
+        refreshHouseData({ force: true })
       },
       alert_broadcast: (evt) => {
         ensureAudio()
         playBroadcast()
         notifyBrowser('KavachPing Advisory', evt.message_en || 'New emergency advisory received.')
-        refreshHouseData()
+        refreshHouseData({ force: true })
       },
       esp32_telemetry: (evt) => {
         if (evt.node_id === profile.node_id || evt.node_id === houseId) {
           fetchSeqRef.current += 1
-          setHouseState((prev) => ({
-            ...prev,
-            sensor_status: evt.status || prev.sensor_status,
-            telemetry: evt.telemetry ? { ...prev.telemetry, ...evt.telemetry } : prev.telemetry,
-          }))
+          const evtMs = (evt.received_at ? Date.parse(evt.received_at) : NaN) || Date.now()
+          setHouseState((prev) => {
+            const prevMs = Date.parse(prev.last_updated_at || prev.created_at || '') || 0
+            if (prevMs > evtMs) return prev
+            return {
+              ...prev,
+              sensor_status: evt.status || prev.sensor_status,
+              telemetry: evt.telemetry ? { ...prev.telemetry, ...evt.telemetry } : prev.telemetry,
+              last_updated_at: evt.received_at || new Date(evtMs).toISOString(),
+            }
+          })
         }
-        refreshHouseData()
+        refreshHouseData({ force: true })
       },
     })
     const interval = setInterval(() => refreshHouseData(), 1500)
